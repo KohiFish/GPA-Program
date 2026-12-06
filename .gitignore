@@ -1,5 +1,11 @@
+/target
 node_modules/
+dist/
+GradeMenu-win32-x64/
 debug-assignments.html
 debug-login.html
-GradeMenu-win32-x64/
-dist
+.env
+.env.*
+*.local
+cookies.json
+*.log
