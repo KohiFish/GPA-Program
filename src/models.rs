@@ -2,6 +2,120 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct HomeworkItem {
+    pub id: u64,
+    pub title: String,
+    pub course: String,
+    pub due_date: String,
+    pub done: bool,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Default)]
+pub enum CourseTier {
+    #[default]
+    Regular,
+    Honors,
+    Ap,
+}
+
+impl CourseTier {
+    pub fn infer(title: &str) -> Self {
+        let lower = title.to_lowercase();
+        if lower.contains("ap ") || lower.ends_with(" ap") || lower.contains("ib ") {
+            Self::Ap
+        } else if lower.contains("aac")
+            || lower.contains("honors")
+            || lower.contains("pre-ap")
+            || lower.contains("adv")
+        {
+            Self::Honors
+        } else {
+            Self::Regular
+        }
+    }
+
+    pub fn boost(self) -> f64 {
+        match self {
+            Self::Regular => 0.0,
+            Self::Honors => 0.5,
+            Self::Ap => 1.0,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Regular => "Regular (+0.0)",
+            Self::Honors => "AAC/Honors (+0.5)",
+            Self::Ap => "AP/IB (+1.0)",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Regular => Self::Honors,
+            Self::Honors => Self::Ap,
+            Self::Ap => Self::Regular,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GpaSummary {
+    pub unweighted: Option<f64>,
+    pub weighted: Option<f64>,
+    pub counted: usize,
+}
+
+pub fn grade_to_gpa_4(avg: f64) -> f64 {
+    if avg >= 90.0 {
+        4.0
+    } else if avg >= 80.0 {
+        3.0
+    } else if avg >= 70.0 {
+        2.0
+    } else {
+        0.0
+    }
+}
+
+pub fn calc_gpa(courses: &[Course], tiers: &HashMap<String, CourseTier>) -> GpaSummary {
+    let mut uw_sum = 0.0;
+    let mut w_sum = 0.0;
+    let mut counted = 0usize;
+
+    for c in courses {
+        let Some(avg) = c.average else { continue };
+        if !avg.is_finite() {
+            continue;
+        }
+        let base = grade_to_gpa_4(avg);
+        let key = if !c.full_name.is_empty() {
+            &c.full_name
+        } else {
+            &c.title
+        };
+        let tier = tiers
+            .get(key)
+            .copied()
+            .unwrap_or_else(|| CourseTier::infer(&c.title));
+        let boosted = if base > 0.0 { base + tier.boost() } else { 0.0 };
+        uw_sum += base;
+        w_sum += boosted;
+        counted += 1;
+    }
+
+    if counted == 0 {
+        GpaSummary::default()
+    } else {
+        GpaSummary {
+            unweighted: Some(uw_sum / counted as f64),
+            weighted: Some(w_sum / counted as f64),
+            counted,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct District {
     pub name: String,
     pub url: String,

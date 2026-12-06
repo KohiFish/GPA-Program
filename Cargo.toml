@@ -27,3 +27,7 @@ url = "2"
 thiserror = "2"
 directories = "6"
 regex = "1"
+raw-window-handle = "0.6"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }

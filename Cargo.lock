@@ -1317,6 +1317,7 @@ dependencies = [
  "global-hotkey",
  "image",
  "muda",
+ "raw-window-handle",
  "regex",
  "reqwest",
  "reqwest_cookie_store",
@@ -1328,6 +1329,7 @@ dependencies = [
  "tokio",
  "tray-icon",
  "url",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

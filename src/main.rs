@@ -9,9 +9,10 @@ use eframe::egui;
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager};
 use muda::{Menu, MenuEvent, MenuItem};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use single_instance::SingleInstance;
 use std::sync::mpsc;
-use tray_icon::TrayIconBuilder;
+use tray_icon::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
 const ICON_PNG: &[u8] = include_bytes!("../icon.png");
 
@@ -48,6 +49,80 @@ fn configure_autostart() {
         }
     }
 }
+
+#[cfg(windows)]
+fn extract_hwnd(cc: &eframe::CreationContext<'_>) -> Option<isize> {
+    let handle = cc.window_handle().ok()?;
+    match handle.as_raw() {
+        RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+        _ => None,
+    }
+}
+
+#[cfg(not(windows))]
+fn extract_hwnd(_cc: &eframe::CreationContext<'_>) -> Option<isize> {
+    None
+}
+
+#[cfg(windows)]
+fn toggle_window(hwnd: isize, ctx: &egui::Context) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IsWindowVisible, SetForegroundWindow, SetWindowPos, ShowWindowAsync, HWND_TOPMOST,
+        SWP_ASYNCWINDOWPOS, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW,
+    };
+
+    let h = hwnd as HWND;
+    unsafe {
+        if IsWindowVisible(h) != 0 {
+            ShowWindowAsync(h, SW_HIDE);
+        } else {
+            ShowWindowAsync(h, SW_SHOW);
+            SetWindowPos(
+                h,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS,
+            );
+            SetForegroundWindow(h);
+            ctx.request_repaint();
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn toggle_window(_hwnd: isize, ctx: &egui::Context) {
+    ctx.request_repaint();
+}
+
+#[cfg(windows)]
+fn close_window(hwnd: isize) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+
+    unsafe {
+        PostMessageW(hwnd as HWND, WM_CLOSE, 0, 0);
+    }
+}
+
+#[cfg(not(windows))]
+fn close_window(_hwnd: isize) {}
+
+#[cfg(windows)]
+fn hide_window_now(hwnd: isize) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindowAsync, SW_HIDE};
+
+    unsafe {
+        ShowWindowAsync(hwnd as HWND, SW_HIDE);
+    }
+}
+
+#[cfg(not(windows))]
+fn hide_window_now(_hwnd: isize) {}
 
 fn main() -> eframe::Result<()> {
     let instance = SingleInstance::new("com.kohifish.gpaprogram")
@@ -92,8 +167,11 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Grade Menu")
-            .with_inner_size([400.0, 550.0])
+            .with_inner_size([420.0, 580.0])
+            .with_min_inner_size([360.0, 480.0])
+            .with_resizable(true)
             .with_decorations(false)
+            .with_transparent(true)
             .with_always_on_top()
             .with_visible(false)
             .with_icon(window_icon),
@@ -106,14 +184,23 @@ fn main() -> eframe::Result<()> {
         "Grade Menu",
         options,
         Box::new(move |cc| {
+            let hwnd = extract_hwnd(cc);
+            if let Some(h) = hwnd {
+                hide_window_now(h);
+            }
+
             let ctx_hk = cc.egui_ctx.clone();
             let tx_hk = sys_tx.clone();
             std::thread::spawn(move || {
                 let rx = GlobalHotKeyEvent::receiver();
                 while let Ok(ev) = rx.recv() {
                     if ev.id == hotkey_id && ev.state == global_hotkey::HotKeyState::Pressed {
-                        let _ = tx_hk.send(SystemEvent::ToggleVisible);
-                        ctx_hk.request_repaint();
+                        if let Some(h) = hwnd {
+                            toggle_window(h, &ctx_hk);
+                        } else {
+                            let _ = tx_hk.send(SystemEvent::ToggleVisible);
+                            ctx_hk.request_repaint();
+                        }
                     }
                 }
             });
@@ -124,16 +211,45 @@ fn main() -> eframe::Result<()> {
                 let rx = MenuEvent::receiver();
                 while let Ok(ev) = rx.recv() {
                     if ev.id == show_id {
-                        let _ = tx_menu.send(SystemEvent::ToggleVisible);
-                        ctx_menu.request_repaint();
+                        if let Some(h) = hwnd {
+                            toggle_window(h, &ctx_menu);
+                        } else {
+                            let _ = tx_menu.send(SystemEvent::ToggleVisible);
+                            ctx_menu.request_repaint();
+                        }
                     } else if ev.id == quit_id {
-                        let _ = tx_menu.send(SystemEvent::Quit);
-                        ctx_menu.request_repaint();
+                        if let Some(h) = hwnd {
+                            close_window(h);
+                        } else {
+                            let _ = tx_menu.send(SystemEvent::Quit);
+                            ctx_menu.request_repaint();
+                        }
                     }
                 }
             });
 
-            Ok(Box::new(GradeMenuApp::new(cc, rt_handle, sys_rx)))
+            let ctx_tray = cc.egui_ctx.clone();
+            let tx_tray = sys_tx.clone();
+            std::thread::spawn(move || {
+                let rx = TrayIconEvent::receiver();
+                while let Ok(ev) = rx.recv() {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = ev
+                    {
+                        if let Some(h) = hwnd {
+                            toggle_window(h, &ctx_tray);
+                        } else {
+                            let _ = tx_tray.send(SystemEvent::ToggleVisible);
+                            ctx_tray.request_repaint();
+                        }
+                    }
+                }
+            });
+
+            Ok(Box::new(GradeMenuApp::new(cc, rt_handle, sys_rx, hwnd)))
         }),
     )
 }
