@@ -38,13 +38,15 @@ fn load_icons() -> (tray_icon::Icon, egui::IconData) {
     #[cfg(target_os = "macos")]
     let tray_target_px = Some(36);
     #[cfg(not(target_os = "macos"))]
-    let tray_target_px = None;
+    let tray_target_px = Some(32);
 
     let (tray_rgba, tray_w, tray_h) = build_tray_rgba(&img, tray_target_px);
     let tray_icon =
         tray_icon::Icon::from_rgba(tray_rgba, tray_w, tray_h).expect("failed to build tray icon");
 
-    let win_img = img.into_rgba8();
+    let win_img = img
+        .resize_exact(64, 64, image::imageops::FilterType::Lanczos3)
+        .into_rgba8();
     let (width, height) = win_img.dimensions();
     let window_icon = egui::IconData {
         rgba: win_img.into_raw(),
@@ -239,6 +241,7 @@ fn toggle_window(hwnd: isize, ctx: &egui::Context) {
         if IsWindowVisible(h) != 0 {
             ALLOW_SHOW.store(false, Ordering::SeqCst);
             ShowWindowAsync(h, SW_HIDE);
+            trim_working_set();
         } else {
             ALLOW_SHOW.store(true, Ordering::SeqCst);
             ShowWindowAsync(h, SW_SHOW);
@@ -276,6 +279,18 @@ fn close_window(hwnd: isize) {
 fn close_window(_hwnd: isize) {}
 
 #[cfg(windows)]
+pub(crate) fn trim_working_set() {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+
+    unsafe {
+        SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn trim_working_set() {}
+
+#[cfg(windows)]
 pub(crate) fn hide_window_now(hwnd: isize) {
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindowAsync, SW_HIDE};
@@ -284,6 +299,7 @@ pub(crate) fn hide_window_now(hwnd: isize) {
     unsafe {
         ShowWindowAsync(hwnd as HWND, SW_HIDE);
     }
+    trim_working_set();
 }
 
 #[cfg(not(windows))]
@@ -298,10 +314,23 @@ fn main() -> eframe::Result<()> {
 
     configure_autostart();
 
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("failed to start tokio runtime");
+    let (rt_tx, rt_rx) = std::sync::mpsc::channel();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    std::thread::Builder::new()
+        .name("net".into())
+        .stack_size(512 * 1024)
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("failed to start tokio runtime");
+            let _ = rt_tx.send(rt.handle().clone());
+            rt.block_on(async {
+                let _ = shutdown_rx.await;
+            });
+        })
+        .expect("failed to spawn tokio runtime thread");
+    let rt_handle = rt_rx.recv().expect("failed to initialize tokio runtime");
 
     let (tray_icon_img, window_icon) = load_icons();
 
@@ -381,6 +410,9 @@ fn main() -> eframe::Result<()> {
     #[allow(unused_mut)]
     let mut options = eframe::NativeOptions {
         persist_window: false,
+        depth_buffer: 0,
+        stencil_buffer: 0,
+        multisampling: 0,
         viewport: egui::ViewportBuilder::default()
             .with_title("Grade Menu")
             .with_inner_size(initial_size)
@@ -402,9 +434,7 @@ fn main() -> eframe::Result<()> {
         }));
     }
 
-    let rt_handle = rt.handle().clone();
-
-    eframe::run_native(
+    let res = eframe::run_native(
         "Grade Menu",
         options,
         Box::new(move |cc| {
@@ -445,71 +475,80 @@ fn main() -> eframe::Result<()> {
                 let ctx_hk = cc.egui_ctx.clone();
                 let vis_hk = window_visible.clone();
                 let size_hk = shared_window_size.clone();
-                std::thread::spawn(move || {
-                    let rx = GlobalHotKeyEvent::receiver();
-                    while let Ok(ev) = rx.recv() {
-                        if ev.id == hotkey_id && ev.state == global_hotkey::HotKeyState::Pressed {
-                            if let Some(h) = hwnd {
-                                toggle_window(h, &ctx_hk);
-                            } else {
-                                toggle_viewport_window(&ctx_hk, &vis_hk, &size_hk, None);
+                let _ = std::thread::Builder::new()
+                    .name("hotkey".into())
+                    .stack_size(128 * 1024)
+                    .spawn(move || {
+                        let rx = GlobalHotKeyEvent::receiver();
+                        while let Ok(ev) = rx.recv() {
+                            if ev.id == hotkey_id && ev.state == global_hotkey::HotKeyState::Pressed {
+                                if let Some(h) = hwnd {
+                                    toggle_window(h, &ctx_hk);
+                                } else {
+                                    toggle_viewport_window(&ctx_hk, &vis_hk, &size_hk, None);
+                                }
                             }
                         }
-                    }
-                });
+                    });
             }
 
             if let Some((show_id, quit_id)) = menu_ids {
                 let ctx_menu = cc.egui_ctx.clone();
                 let vis_menu = window_visible.clone();
                 let size_menu = shared_window_size.clone();
-                std::thread::spawn(move || {
-                    let rx = MenuEvent::receiver();
-                    while let Ok(ev) = rx.recv() {
-                        if ev.id == show_id {
-                            if let Some(h) = hwnd {
-                                toggle_window(h, &ctx_menu);
-                            } else {
-                                toggle_viewport_window(&ctx_menu, &vis_menu, &size_menu, None);
-                            }
-                        } else if ev.id == quit_id {
-                            if let Some(h) = hwnd {
-                                close_window(h);
-                            } else {
-                                close_viewport_window(&ctx_menu);
+                let _ = std::thread::Builder::new()
+                    .name("menu-events".into())
+                    .stack_size(128 * 1024)
+                    .spawn(move || {
+                        let rx = MenuEvent::receiver();
+                        while let Ok(ev) = rx.recv() {
+                            if ev.id == show_id {
+                                if let Some(h) = hwnd {
+                                    toggle_window(h, &ctx_menu);
+                                } else {
+                                    toggle_viewport_window(&ctx_menu, &vis_menu, &size_menu, None);
+                                }
+                            } else if ev.id == quit_id {
+                                if let Some(h) = hwnd {
+                                    close_window(h);
+                                } else {
+                                    close_viewport_window(&ctx_menu);
+                                }
                             }
                         }
-                    }
-                });
+                    });
 
                 let ctx_tray = cc.egui_ctx.clone();
                 let vis_tray = window_visible.clone();
                 let size_tray = shared_window_size.clone();
-                std::thread::spawn(move || {
-                    let rx = TrayIconEvent::receiver();
-                    while let Ok(ev) = rx.recv() {
-                        if let TrayIconEvent::Click {
-                            button: MouseButton::Left,
-                            button_state: MouseButtonState::Up,
-                            rect,
-                            ..
-                        } = ev
-                        {
-                            if let Some(h) = hwnd {
-                                toggle_window(h, &ctx_tray);
-                            } else {
-                                #[cfg(target_os = "macos")]
-                                let anchor = Some(rect);
-                                #[cfg(not(target_os = "macos"))]
-                                let anchor = {
-                                    let _ = rect;
-                                    None
-                                };
-                                toggle_viewport_window(&ctx_tray, &vis_tray, &size_tray, anchor);
+                let _ = std::thread::Builder::new()
+                    .name("tray-events".into())
+                    .stack_size(128 * 1024)
+                    .spawn(move || {
+                        let rx = TrayIconEvent::receiver();
+                        while let Ok(ev) = rx.recv() {
+                            if let TrayIconEvent::Click {
+                                button: MouseButton::Left,
+                                button_state: MouseButtonState::Up,
+                                rect,
+                                ..
+                            } = ev
+                            {
+                                if let Some(h) = hwnd {
+                                    toggle_window(h, &ctx_tray);
+                                } else {
+                                    #[cfg(target_os = "macos")]
+                                    let anchor = Some(rect);
+                                    #[cfg(not(target_os = "macos"))]
+                                    let anchor = {
+                                        let _ = rect;
+                                        None
+                                    };
+                                    toggle_viewport_window(&ctx_tray, &vis_tray, &size_tray, anchor);
+                                }
                             }
                         }
-                    }
-                });
+                    });
             }
 
             Ok(Box::new(GradeMenuApp::new(
@@ -523,7 +562,9 @@ fn main() -> eframe::Result<()> {
                 tray,
             )))
         }),
-    )
+    );
+    drop(shutdown_tx);
+    res
 }
 
 #[cfg(test)]

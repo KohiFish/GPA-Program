@@ -90,6 +90,9 @@ impl HacClient {
         let cookie_store = Arc::new(CookieStoreMutex::new(store));
         let client = Client::builder()
             .cookie_provider(Arc::clone(&cookie_store))
+            .pool_max_idle_per_host(1)
+            .pool_idle_timeout(std::time::Duration::from_secs(15))
+            .tcp_nodelay(true)
             .build()
             .expect("failed to build reqwest client");
 
@@ -125,45 +128,67 @@ impl HacClient {
         let base = base_url.trim_end_matches('/');
         let assignments_url = format!("{base}{ASSIGNMENT_PATH}");
 
-        let mut html = self.client.get(&assignments_url).send().await?.text().await?;
-        if has_password_input(&html) {
-            if user.trim().is_empty() || pass.is_empty() {
-                return Err(HacError::SessionExpired);
-            }
-            self.login(base, user, pass).await?;
-            html = self.client.get(&assignments_url).send().await?.text().await?;
-        }
-
-        if std::env::var_os("DEV").is_some() {
-            let _ = fs::write("debug-assignments.html", &html);
-        }
-
-        let courses = parse_assignments_html(&html);
-        let (marking_periods, current_marking_period) = parse_marking_periods(&html);
-
-        let mut selected_marking_period = current_marking_period.clone();
-        let mut selected_courses = None;
-
-        if let Some(req) = requested_mp {
-            let target = resolve_marking_period_value(&marking_periods, req);
-            if current_marking_period.as_deref() != Some(target.as_str())
-                && !target.is_empty()
-                && let Ok((action, fields)) =
-                    extract_assignments_postback_form(&html, &assignments_url, &target)
-            {
-                let post_html = self.client.post(&action).form(&fields).send().await?.text().await?;
-                if has_password_input(&post_html) {
+        let (
+            mut courses,
+            marking_periods,
+            current_marking_period,
+            selected_marking_period,
+            selected_courses,
+        ) = {
+            let mut html = self.client.get(&assignments_url).send().await?.text().await?;
+            if has_password_input(&html) {
+                if user.trim().is_empty() || pass.is_empty() {
                     return Err(HacError::SessionExpired);
                 }
-                let (_, post_selected) = parse_marking_periods(&post_html);
-                selected_courses = Some(parse_assignments_html(&post_html));
-                selected_marking_period = post_selected.or(Some(target));
+                self.login(base, user, pass).await?;
+                html = self.client.get(&assignments_url).send().await?.text().await?;
             }
-        }
 
-        let transcript = self.fetch_transcript(base).await;
-        let calendar_events = self.fetch_calendar(base).await;
+            if std::env::var_os("DEV").is_some() {
+                let _ = fs::write("debug-assignments.html", &html);
+            }
+
+            let courses = parse_assignments_html(&html);
+            let (marking_periods, current_marking_period) = parse_marking_periods(&html);
+
+            let mut selected_marking_period = current_marking_period.clone();
+            let mut selected_courses = None;
+
+            if let Some(req) = requested_mp {
+                let target = resolve_marking_period_value(&marking_periods, req);
+                if current_marking_period.as_deref() != Some(target.as_str())
+                    && !target.is_empty()
+                    && let Ok((action, fields)) =
+                        extract_assignments_postback_form(&html, &assignments_url, &target)
+                {
+                    let post_html = self.client.post(&action).form(&fields).send().await?.text().await?;
+                    if has_password_input(&post_html) {
+                        return Err(HacError::SessionExpired);
+                    }
+                    let (_, post_selected) = parse_marking_periods(&post_html);
+                    let mut parsed = parse_assignments_html(&post_html);
+                    parsed.shrink_to_fit();
+                    selected_courses = Some(parsed);
+                    selected_marking_period = post_selected.or(Some(target));
+                }
+            }
+
+            (
+                courses,
+                marking_periods,
+                current_marking_period,
+                selected_marking_period,
+                selected_courses,
+            )
+        };
+
+        let mut transcript = self.fetch_transcript(base).await;
+        let mut calendar_events = self.fetch_calendar(base).await;
         let profile = self.fetch_demographic(base).await;
+
+        courses.shrink_to_fit();
+        transcript.courses.shrink_to_fit();
+        calendar_events.shrink_to_fit();
 
         self.save_cookies();
         Ok(HacData {

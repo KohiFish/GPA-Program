@@ -120,8 +120,11 @@ enum CalendarFilter {
 }
 
 struct DetailState {
-    course: Course,
-    mp_label: Option<String>,
+    heading: String,
+    subtitle: String,
+    average: Option<f64>,
+    categories: Vec<Category>,
+    baseline: Option<f64>,
     editing: bool,
     open_categories: HashSet<String>,
     last_key: String,
@@ -148,9 +151,25 @@ impl DetailState {
             next_id += 1;
         }
 
+        let heading = if !course.title.is_empty() {
+            course.title.clone()
+        } else {
+            course.full_name.clone()
+        };
+        let subtitle = match (course.code.is_empty(), mp_label.as_deref()) {
+            (false, Some(mp)) => format!("{} • {mp}", course.code),
+            (false, None) => course.code.clone(),
+            (true, Some(mp)) => mp.to_string(),
+            (true, None) => String::new(),
+        };
+        let baseline = calc_grade(&course.categories, &items).total;
+
         Self {
-            course: course.clone(),
-            mp_label,
+            heading,
+            subtitle,
+            average: course.average,
+            categories: course.categories.clone(),
+            baseline,
             editing: false,
             open_categories: HashSet::new(),
             last_key: String::new(),
@@ -227,6 +246,8 @@ pub struct GradeMenuApp {
 
     planner_sub_tab: PlannerSubTab,
     calendar_events: Vec<CalendarEvent>,
+    cached_calendar: Option<(SimpleDate, Vec<CalendarEvent>, Vec<u64>)>,
+    calendar_dirty: bool,
     calendar_year: i32,
     calendar_month: u8,
     calendar_filter: CalendarFilter,
@@ -398,6 +419,8 @@ impl GradeMenuApp {
             new_hw_due: String::new(),
             planner_sub_tab: PlannerSubTab::Planner,
             calendar_events: Vec::new(),
+            cached_calendar: None,
+            calendar_dirty: true,
             calendar_year: today.year,
             calendar_month: today.month,
             calendar_filter: CalendarFilter::All,
@@ -443,6 +466,26 @@ impl GradeMenuApp {
             ""
         };
         raw.trim_end_matches('/').to_string()
+    }
+
+    fn ensure_calendar_cache(&mut self, today: SimpleDate) {
+        let needs_rebuild = self.calendar_dirty
+            || self
+                .cached_calendar
+                .as_ref()
+                .is_none_or(|(d, _, _)| *d != today);
+        if needs_rebuild {
+            let (mut merged, mut unscheduled) = build_merged_calendar_events(
+                &self.calendar_events,
+                &self.courses,
+                &self.homework,
+                today,
+            );
+            merged.shrink_to_fit();
+            unscheduled.shrink_to_fit();
+            self.cached_calendar = Some((today, merged, unscheduled));
+            self.calendar_dirty = false;
+        }
     }
 
     fn active_marking_period_value(&self) -> Option<&str> {
@@ -586,12 +629,15 @@ impl GradeMenuApp {
                         .or_else(|| self.marking_periods.first().map(|p| p.value.clone()));
 
                     if let Some(cur) = &self.current_marking_period {
-                        self.mp_courses.insert(cur.clone(), data.courses.clone());
+                        let mut cur_courses = data.courses.clone();
+                        cur_courses.shrink_to_fit();
+                        self.mp_courses.insert(cur.clone(), cur_courses);
                     }
 
-                    if let (Some(sel_mp), Some(sel_courses)) =
+                    if let (Some(sel_mp), Some(mut sel_courses)) =
                         (data.selected_marking_period, data.selected_courses)
                     {
+                        sel_courses.shrink_to_fit();
                         self.mp_courses.insert(sel_mp.clone(), sel_courses);
                         self.selected_marking_period = Some(sel_mp);
                     } else {
@@ -599,14 +645,21 @@ impl GradeMenuApp {
                     }
 
                     self.courses = data.courses;
+                    self.courses.shrink_to_fit();
                     self.transcript = data.transcript;
+                    self.transcript.courses.shrink_to_fit();
                     self.calendar_events = data.calendar_events;
+                    self.calendar_events.shrink_to_fit();
+                    self.calendar_dirty = true;
                     self.student_profile = data.profile;
                     self.detail = None;
                     self.connection_status.clear();
                     if self.screen == Screen::Login {
                         self.screen = Screen::Main;
                         self.active_tab = Tab::Grades;
+                    }
+                    if !self.window_visible.load(Ordering::SeqCst) {
+                        crate::trim_working_set();
                     }
                 }
                 FetchResult::Error {
@@ -622,10 +675,11 @@ impl GradeMenuApp {
                         self.courses_status = format!("Refresh failed: {message}");
                     }
                 }
-                FetchResult::MarkingPeriodSuccess { request_id, result } => {
+                FetchResult::MarkingPeriodSuccess { request_id, mut result } => {
                     if !result.marking_periods.is_empty() {
                         self.marking_periods = result.marking_periods;
                     }
+                    result.courses.shrink_to_fit();
                     self.mp_courses
                         .insert(result.requested_value.clone(), result.courses.clone());
                     if let Some(active) = &result.active_value {
@@ -633,6 +687,8 @@ impl GradeMenuApp {
                             .insert(active.clone(), result.courses.clone());
                         if self.current_marking_period.as_deref() == Some(active.as_str()) {
                             self.courses = result.courses;
+                            self.courses.shrink_to_fit();
+                            self.calendar_dirty = true;
                         }
                     }
                     if request_id == self.mp_request_id {
@@ -644,6 +700,9 @@ impl GradeMenuApp {
                         {
                             self.selected_marking_period = Some(active);
                         }
+                    }
+                    if !self.window_visible.load(Ordering::SeqCst) {
+                        crate::trim_working_set();
                     }
                 }
                 FetchResult::MarkingPeriodError {
@@ -1237,17 +1296,19 @@ impl GradeMenuApp {
                                 continue;
                             }
                             let today = today_local();
-                            let (merged, _) = build_merged_calendar_events(
-                                &self.calendar_events,
-                                &self.courses,
-                                &self.homework,
-                                today,
-                            );
-                            let upcoming: Vec<CalendarEvent> = merged
-                                .into_iter()
-                                .filter(|ev| ev.date >= today && !ev.done)
-                                .take(5)
-                                .collect();
+                            self.ensure_calendar_cache(today);
+                            let mut open_calendar = false;
+                            let upcoming: Vec<&CalendarEvent> = self
+                                .cached_calendar
+                                .as_ref()
+                                .map(|(_, merged, _)| {
+                                    merged
+                                        .iter()
+                                        .filter(|ev| ev.date >= today && !ev.done)
+                                        .take(5)
+                                        .collect()
+                                })
+                                .unwrap_or_default();
 
                             make_card(Margin::same(theme.card_padding)).show(ui, |ui| {
                                 ui.set_width((avail_w - 24.0).max(120.0));
@@ -1270,8 +1331,7 @@ impl GradeMenuApp {
                                             .on_hover_cursor(CursorIcon::PointingHand)
                                             .clicked()
                                         {
-                                            self.active_tab = Tab::Planner;
-                                            self.planner_sub_tab = PlannerSubTab::Calendar;
+                                            open_calendar = true;
                                         }
                                     });
                                 });
@@ -1325,6 +1385,10 @@ impl GradeMenuApp {
                                     }
                                 }
                             });
+                            if open_calendar {
+                                self.active_tab = Tab::Planner;
+                                self.planner_sub_tab = PlannerSubTab::Calendar;
+                            }
                             ui.add_space(10.0);
                         }
                         HomeWidgetKind::CustomNote => {
@@ -1738,7 +1802,6 @@ impl GradeMenuApp {
         let Some(detail) = self.detail.as_mut() else {
             return;
         };
-        let course = detail.course.clone();
 
         let back = accent_button(ui, "← Back", 12.5, None, true, theme);
         if back.clicked() {
@@ -1748,22 +1811,12 @@ impl GradeMenuApp {
 
         ui.add_space(6.0);
 
-        let baseline = calc_grade(
-            &course.categories,
-            &course
-                .assignments
-                .iter()
-                .enumerate()
-                .map(|(i, a)| WhatIfItem::from_assignment(i as u64, a))
-                .collect::<Vec<_>>(),
-        )
-        .total;
-
-        let result = calc_grade(&course.categories, &detail.items);
+        let baseline = detail.baseline;
+        let result = calc_grade(&detail.categories, &detail.items);
         let dirty = detail.is_dirty();
 
-        let category_names: Vec<String> = if !course.categories.is_empty() {
-            course.categories.iter().map(|c| c.name.clone()).collect()
+        let category_names: Vec<String> = if !detail.categories.is_empty() {
+            detail.categories.iter().map(|c| c.name.clone()).collect()
         } else {
             let mut seen = HashSet::new();
             detail
@@ -1780,20 +1833,9 @@ impl GradeMenuApp {
         ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let heading = if !course.title.is_empty() {
-                    &course.title
-                } else {
-                    &course.full_name
-                };
-                ui.label(bold_text(heading, 20.0, theme.text_primary));
-                let subtitle = match (course.code.is_empty(), detail.mp_label.as_deref()) {
-                    (false, Some(mp)) => format!("{} • {mp}", course.code),
-                    (false, None) => course.code.clone(),
-                    (true, Some(mp)) => mp.to_string(),
-                    (true, None) => String::new(),
-                };
-                if !subtitle.is_empty() {
-                    ui.label(RichText::new(subtitle).size(12.5).color(theme.text_muted));
+                ui.label(bold_text(&detail.heading, 20.0, theme.text_primary));
+                if !detail.subtitle.is_empty() {
+                    ui.label(RichText::new(&detail.subtitle).size(12.5).color(theme.text_muted));
                 }
 
                 ui.add_space(8.0);
@@ -1810,7 +1852,7 @@ impl GradeMenuApp {
                             ui.set_width((box_width - 20.0).max(80.0));
                             ui.label(RichText::new("CURRENT").size(11.0).color(theme.text_muted));
                             ui.add_space(6.0);
-                            draw_grade_badge(ui, course.average, true, theme);
+                            draw_grade_badge(ui, detail.average, true, theme);
                             if detail.editing || dirty {
                                 ui.add_space(6.0);
                                 ui.label(RichText::new(" ").size(11.5));
@@ -1907,7 +1949,7 @@ impl GradeMenuApp {
                 if detail.editing || dirty {
                     ui.add_space(4.0);
                     let mut note = "Estimate only. Your teacher may round, drop scores, or weight things differently.".to_string();
-                    if let (Some(b), Some(avg)) = (baseline, course.average)
+                    if let (Some(b), Some(avg)) = (baseline, detail.average)
                         && (b - avg).abs() > 0.15
                     {
                         note.push_str(&format!(
@@ -1921,7 +1963,7 @@ impl GradeMenuApp {
                 ui.label(RichText::new("CATEGORIES").size(11.5).color(theme.text_muted));
                 ui.add_space(4.0);
 
-                let mut groups: Vec<(String, String, Option<&Category>)> = course
+                let mut groups: Vec<(String, String, Option<&Category>)> = detail
                     .categories
                     .iter()
                     .map(|c| {
@@ -3105,11 +3147,13 @@ impl GradeMenuApp {
                 self.new_hw_title.clear();
                 self.new_hw_course.clear();
                 self.new_hw_due.clear();
+                self.calendar_dirty = true;
             }
         });
 
         ui.add_space(10.0);
         let mut remove_id: Option<u64> = None;
+        let mut hw_toggled = false;
 
         ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -3134,7 +3178,9 @@ impl GradeMenuApp {
                     card_frame(theme, Margin::symmetric(12, 10)).show(ui, |ui| {
                         ui.set_width((row_w - 24.0).max(120.0));
                         ui.horizontal(|ui| {
-                            ui.checkbox(&mut item.done, "");
+                            if ui.checkbox(&mut item.done, "").changed() {
+                                hw_toggled = true;
+                            }
                             let text_w = (ui.available_width() - 32.0).max(80.0);
                             ui.allocate_ui_with_layout(
                                 Vec2::new(text_w, 0.0),
@@ -3189,8 +3235,12 @@ impl GradeMenuApp {
                 }
             });
 
+        if hw_toggled {
+            self.calendar_dirty = true;
+        }
         if let Some(id) = remove_id {
             self.homework.retain(|h| h.id != id);
+            self.calendar_dirty = true;
         }
     }
 
@@ -3275,30 +3325,25 @@ impl GradeMenuApp {
 
         ui.add_space(6.0);
 
-        let (merged, unscheduled_ids) = build_merged_calendar_events(
-            &self.calendar_events,
-            &self.courses,
-            &self.homework,
-            today,
-        );
+        self.ensure_calendar_cache(today);
+        let (_, merged, unscheduled_ids) = self
+            .cached_calendar
+            .as_ref()
+            .expect("calendar cache initialized");
 
-        let filtered: Vec<CalendarEvent> = merged
-            .into_iter()
-            .filter(|ev| match self.calendar_filter {
+        let mut by_day: HashMap<u8, Vec<&CalendarEvent>> = HashMap::new();
+        for ev in merged {
+            let keep = match self.calendar_filter {
                 CalendarFilter::All => true,
                 CalendarFilter::HacOnly => ev.source != CalendarSource::Planner,
                 CalendarFilter::PlannerOnly => ev.source == CalendarSource::Planner,
-            })
-            .collect();
-
-        let days_in_month = SimpleDate::days_in_month(self.calendar_year, self.calendar_month);
-        let mut by_day: HashMap<u8, Vec<CalendarEvent>> = HashMap::new();
-        for ev in &filtered {
-            if ev.date.year == self.calendar_year && ev.date.month == self.calendar_month {
-                by_day.entry(ev.date.day).or_default().push(ev.clone());
+            };
+            if keep && ev.date.year == self.calendar_year && ev.date.month == self.calendar_month {
+                by_day.entry(ev.date.day).or_default().push(ev);
             }
         }
 
+        let days_in_month = SimpleDate::days_in_month(self.calendar_year, self.calendar_month);
         let mut toggle_hw_id: Option<u64> = None;
         let mut open_course_idx: Option<usize> = None;
 
@@ -3516,6 +3561,7 @@ impl GradeMenuApp {
             && let Some(item) = self.homework.iter_mut().find(|h| h.id == id)
         {
             item.done = !item.done;
+            self.calendar_dirty = true;
         }
         if let Some(idx) = open_course_idx
             && idx < self.courses.len()
@@ -3569,6 +3615,8 @@ impl GradeMenuApp {
                             self.current_marking_period = None;
                             self.selected_marking_period = None;
                             self.marking_periods = MarkingPeriod::defaults();
+                            self.cached_calendar = None;
+                            self.calendar_dirty = true;
                             self.show_past_credits = false;
                             self.student_profile = StudentProfile::default();
                         }
@@ -5247,6 +5295,7 @@ fn hide_window(hwnd: Option<isize>, ctx: &egui::Context) {
         crate::hide_window_now(h);
     } else {
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        crate::trim_working_set();
     }
 }
 
@@ -5256,8 +5305,6 @@ fn hide_window(_hwnd: Option<isize>, ctx: &egui::Context) {
 }
 
 fn configure_fonts(ctx: &egui::Context) {
-    let mut fonts = FontDefinitions::default();
-
     #[cfg(windows)]
     let (regular_candidates, bold_candidates): (&[&str], &[&str]) = (
         &[r"C:\Windows\Fonts\segoeui.ttf", r"C:\Windows\Fonts\arial.ttf"],
@@ -5308,19 +5355,39 @@ fn configure_fonts(ctx: &egui::Context) {
     #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     let (regular_candidates, bold_candidates): (&[&str], &[&str]) = (&[], &[]);
 
-    if let Some(bytes) = regular_candidates
-        .iter()
-        .find_map(|p| std::fs::read(p).ok())
-    {
+    let bold_family = FontFamily::Name("bold".into());
+
+    if let Some(regular_bytes) = regular_candidates.iter().find_map(|p| std::fs::read(p).ok()) {
+        let mut fonts = FontDefinitions::empty();
         fonts
             .font_data
-            .insert("ui_regular".to_owned(), FontData::from_owned(bytes).into());
-        if let Some(list) = fonts.families.get_mut(&FontFamily::Proportional) {
-            list.insert(0, "ui_regular".to_owned());
+            .insert("ui_regular".to_owned(), FontData::from_owned(regular_bytes).into());
+        fonts
+            .families
+            .insert(FontFamily::Proportional, vec!["ui_regular".to_owned()]);
+        fonts
+            .families
+            .insert(FontFamily::Monospace, vec!["ui_regular".to_owned()]);
+
+        if let Some(bold_bytes) = bold_candidates.iter().find_map(|p| std::fs::read(p).ok()) {
+            fonts
+                .font_data
+                .insert("ui_bold".to_owned(), FontData::from_owned(bold_bytes).into());
+            fonts.families.insert(
+                bold_family,
+                vec!["ui_bold".to_owned(), "ui_regular".to_owned()],
+            );
+        } else {
+            fonts
+                .families
+                .insert(bold_family, vec!["ui_regular".to_owned()]);
         }
+
+        ctx.set_fonts(fonts);
+        return;
     }
 
-    let bold_family = FontFamily::Name("bold".into());
+    let mut fonts = FontDefinitions::default();
     if let Some(bytes) = bold_candidates.iter().find_map(|p| std::fs::read(p).ok()) {
         fonts
             .font_data
