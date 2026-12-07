@@ -10,6 +10,22 @@ pub struct HomeworkItem {
     pub done: bool,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct StudentProfile {
+    pub name: String,
+    pub email: String,
+    pub grade: String,
+}
+
+impl StudentProfile {
+    pub fn is_empty(&self) -> bool {
+        self.name.trim().is_empty()
+            && self.email.trim().is_empty()
+            && self.grade.trim().is_empty()
+    }
+}
+
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Default)]
 pub enum CourseTier {
     #[default]
@@ -19,21 +35,6 @@ pub enum CourseTier {
 }
 
 impl CourseTier {
-    pub fn infer(title: &str) -> Self {
-        let lower = title.to_lowercase();
-        if lower.contains("ap ") || lower.ends_with(" ap") || lower.contains("ib ") {
-            Self::Ap
-        } else if lower.contains("aac")
-            || lower.contains("honors")
-            || lower.contains("pre-ap")
-            || lower.contains("adv")
-        {
-            Self::Honors
-        } else {
-            Self::Regular
-        }
-    }
-
     pub fn boost(self) -> f64 {
         match self {
             Self::Regular => 0.0,
@@ -59,11 +60,60 @@ impl CourseTier {
     }
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscriptCourse {
+    pub year: String,
+    pub grade_level: String,
+    pub building: String,
+    pub code: String,
+    pub title: String,
+    pub grades: Vec<f64>,
+    pub grade_labels: Vec<String>,
+    pub credits: f64,
+}
+
+impl TranscriptCourse {
+    pub fn tier_key(&self) -> String {
+        format!("transcript:{}:{}:{}", self.year, self.code, self.title)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscriptGpaEntry {
+    pub label: String,
+    pub value: String,
+    pub numeric: Option<f64>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TranscriptData {
+    pub courses: Vec<TranscriptCourse>,
+    pub total_credits: f64,
+    pub official_unweighted_gpa: Option<f64>,
+    pub official_weighted_gpa: Option<f64>,
+    #[serde(default)]
+    pub gpa_entries: Vec<TranscriptGpaEntry>,
+}
+
+impl TranscriptData {
+    pub fn credited_course_count(&self) -> usize {
+        self.courses
+            .iter()
+            .filter(|c| c.credits.is_finite() && c.credits > 0.0)
+            .count()
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GpaSummary {
     pub unweighted: Option<f64>,
     pub weighted: Option<f64>,
     pub counted: usize,
+    pub current_counted: usize,
+    pub past_counted: usize,
 }
 
 pub fn grade_to_gpa_4(avg: f64) -> f64 {
@@ -78,10 +128,46 @@ pub fn grade_to_gpa_4(avg: f64) -> f64 {
     }
 }
 
-pub fn calc_gpa(courses: &[Course], tiers: &HashMap<String, CourseTier>) -> GpaSummary {
+const CURRENT_COURSE_CREDIT: f64 = 0.5;
+
+pub fn calc_gpa(
+    courses: &[Course],
+    transcript_courses: &[TranscriptCourse],
+    tiers: &HashMap<String, CourseTier>,
+) -> GpaSummary {
     let mut uw_sum = 0.0;
     let mut w_sum = 0.0;
-    let mut counted = 0usize;
+    let mut credit_sum = 0.0;
+    let mut current_counted = 0usize;
+    let mut past_counted = 0usize;
+
+    for tc in transcript_courses {
+        if !tc.credits.is_finite() || tc.credits <= 0.0 || tc.grades.is_empty() {
+            continue;
+        }
+        let valid_grades: Vec<f64> = tc
+            .grades
+            .iter()
+            .copied()
+            .filter(|g| g.is_finite())
+            .collect();
+        if valid_grades.is_empty() {
+            continue;
+        }
+        let tier = tiers
+            .get(&tc.tier_key())
+            .copied()
+            .unwrap_or(CourseTier::Regular);
+        let per_term_credit = tc.credits / valid_grades.len() as f64;
+        for g in valid_grades {
+            let base = grade_to_gpa_4(g);
+            let boosted = if base > 0.0 { base + tier.boost() } else { 0.0 };
+            uw_sum += base * per_term_credit;
+            w_sum += boosted * per_term_credit;
+            credit_sum += per_term_credit;
+        }
+        past_counted += 1;
+    }
 
     for c in courses {
         let Some(avg) = c.average else { continue };
@@ -97,20 +183,24 @@ pub fn calc_gpa(courses: &[Course], tiers: &HashMap<String, CourseTier>) -> GpaS
         let tier = tiers
             .get(key)
             .copied()
-            .unwrap_or_else(|| CourseTier::infer(&c.title));
+            .unwrap_or(CourseTier::Regular);
         let boosted = if base > 0.0 { base + tier.boost() } else { 0.0 };
-        uw_sum += base;
-        w_sum += boosted;
-        counted += 1;
+        uw_sum += base * CURRENT_COURSE_CREDIT;
+        w_sum += boosted * CURRENT_COURSE_CREDIT;
+        credit_sum += CURRENT_COURSE_CREDIT;
+        current_counted += 1;
     }
 
-    if counted == 0 {
+    let counted = current_counted + past_counted;
+    if credit_sum <= 0.0 {
         GpaSummary::default()
     } else {
         GpaSummary {
-            unweighted: Some(uw_sum / counted as f64),
-            weighted: Some(w_sum / counted as f64),
+            unweighted: Some(uw_sum / credit_sum),
+            weighted: Some(w_sum / credit_sum),
             counted,
+            current_counted,
+            past_counted,
         }
     }
 }
@@ -403,5 +493,94 @@ mod tests {
         let res = calc_grade(&categories, &items);
         let total = res.total.unwrap();
         assert!((total - 80.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_calc_gpa_defaults_to_regular_without_guessing() {
+        let current = vec![Course {
+            full_name: "MATH 101 - 1 AP Biology".into(),
+            code: "MATH 101 - 1".into(),
+            title: "AP Biology".into(),
+            average: Some(95.0),
+            ..Default::default()
+        }];
+        let past = vec![TranscriptCourse {
+            year: "2024-2025".into(),
+            grade_level: "07".into(),
+            building: "Middle School".into(),
+            code: "0206AA - 1".into(),
+            title: "Alief AAC Algebra I".into(),
+            grades: vec![100.0, 99.0],
+            grade_labels: vec!["S1: 100".into(), "S2: 99".into()],
+            credits: 1.0,
+        }];
+
+        let empty_tiers = HashMap::new();
+        let summary_default = calc_gpa(&current, &past, &empty_tiers);
+        assert!((summary_default.unweighted.unwrap() - 4.0).abs() < 1e-6);
+        assert!((summary_default.weighted.unwrap() - 4.0).abs() < 1e-6);
+
+        let mut tiers = HashMap::new();
+        tiers.insert(past[0].tier_key(), CourseTier::Honors);
+        let summary_override = calc_gpa(&current, &past, &tiers);
+        let expected_w = (4.5 * 0.5 + 4.5 * 0.5 + 4.0 * 0.5) / 1.5;
+        assert!((summary_override.weighted.unwrap() - expected_w).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_calc_gpa_with_transcript_and_current() {
+        let current = vec![Course {
+            full_name: "MATH 101 - 1 AP Calculus".into(),
+            code: "MATH 101 - 1".into(),
+            title: "AP Calculus".into(),
+            average: Some(94.0),
+            ..Default::default()
+        }];
+        let past = vec![
+            TranscriptCourse {
+                year: "2024-2025".into(),
+                grade_level: "10".into(),
+                building: "High School".into(),
+                code: "ENG2".into(),
+                title: "English II".into(),
+                grades: vec![92.0, 88.0],
+                grade_labels: vec!["S1: 92".into(), "S2: 88".into()],
+                credits: 1.0,
+            },
+            TranscriptCourse {
+                year: "2024-2025".into(),
+                grade_level: "10".into(),
+                building: "High School".into(),
+                code: "PE".into(),
+                title: "PE Pass".into(),
+                grades: vec![],
+                grade_labels: vec!["P".into()],
+                credits: 0.5,
+            },
+            TranscriptCourse {
+                year: "2024-2025".into(),
+                grade_level: "10".into(),
+                building: "High School".into(),
+                code: "ZERO".into(),
+                title: "Zero Credit".into(),
+                grades: vec![70.0],
+                grade_labels: vec!["70".into()],
+                credits: 0.0,
+            },
+        ];
+
+        let mut tiers = HashMap::new();
+        tiers.insert(past[0].tier_key(), CourseTier::Honors);
+
+        let summary = calc_gpa(&current, &past, &tiers);
+        assert_eq!(summary.current_counted, 1);
+        assert_eq!(summary.past_counted, 1);
+        assert_eq!(summary.counted, 2);
+        // 1.0 credit (0.5 at 4.0 + 0.5 at 3.0) + 0.5 credit (at 4.0) = 5.5 / 1.5
+        let expected_uw = (4.0 * 0.5 + 3.0 * 0.5 + 4.0 * 0.5) / 1.5;
+        // Weighted: past English II (Honors +0.5): 4.5*0.5 + 3.5*0.5; current AP Calculus defaults to Regular (+0.0): 4.0*0.5
+        let expected_w = (4.5 * 0.5 + 3.5 * 0.5 + 4.0 * 0.5) / 1.5;
+        assert!((summary.unweighted.unwrap() - expected_uw).abs() < 1e-6);
+        assert!((summary.weighted.unwrap() - expected_w).abs() < 1e-6);
     }
 }

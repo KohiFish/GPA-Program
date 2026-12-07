@@ -1,8 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod calendar;
 mod hac;
 mod models;
+mod theme;
 
 use app::{GradeMenuApp, SystemEvent};
 use eframe::egui;
@@ -65,6 +67,61 @@ fn extract_hwnd(_cc: &eframe::CreationContext<'_>) -> Option<isize> {
 }
 
 #[cfg(windows)]
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+
+#[cfg(windows)]
+static ALLOW_SHOW: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+static ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+
+#[cfg(windows)]
+unsafe extern "system" fn window_proc_hook(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows_sys::Win32::Foundation::WPARAM,
+    lparam: windows_sys::Win32::Foundation::LPARAM,
+) -> windows_sys::Win32::Foundation::LRESULT {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CallWindowProcW, DefWindowProcW, SWP_SHOWWINDOW, WINDOWPOS, WM_WINDOWPOSCHANGING, WNDPROC,
+    };
+
+    if msg == WM_WINDOWPOSCHANGING && !ALLOW_SHOW.load(Ordering::SeqCst) {
+        let wp = lparam as *mut WINDOWPOS;
+        if !wp.is_null() {
+            unsafe {
+                (*wp).flags &= !SWP_SHOWWINDOW;
+            }
+        }
+    }
+
+    let orig = ORIG_WNDPROC.load(Ordering::SeqCst);
+    if orig != 0 {
+        let proc_fn: WNDPROC = unsafe { std::mem::transmute(orig) };
+        unsafe { CallWindowProcW(proc_fn, hwnd, msg, wparam, lparam) }
+    } else {
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+}
+
+#[cfg(windows)]
+fn install_window_hook(hwnd: isize) {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SetWindowLongPtrW, GWLP_WNDPROC};
+
+    unsafe {
+        let prev = SetWindowLongPtrW(
+            hwnd as HWND,
+            GWLP_WNDPROC,
+            window_proc_hook as *const () as usize as isize,
+        );
+        ORIG_WNDPROC.store(prev, Ordering::SeqCst);
+    }
+}
+
+#[cfg(not(windows))]
+fn install_window_hook(_hwnd: isize) {}
+
+#[cfg(windows)]
 fn toggle_window(hwnd: isize, ctx: &egui::Context) {
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -75,8 +132,10 @@ fn toggle_window(hwnd: isize, ctx: &egui::Context) {
     let h = hwnd as HWND;
     unsafe {
         if IsWindowVisible(h) != 0 {
+            ALLOW_SHOW.store(false, Ordering::SeqCst);
             ShowWindowAsync(h, SW_HIDE);
         } else {
+            ALLOW_SHOW.store(true, Ordering::SeqCst);
             ShowWindowAsync(h, SW_SHOW);
             SetWindowPos(
                 h,
@@ -112,17 +171,18 @@ fn close_window(hwnd: isize) {
 fn close_window(_hwnd: isize) {}
 
 #[cfg(windows)]
-fn hide_window_now(hwnd: isize) {
+pub(crate) fn hide_window_now(hwnd: isize) {
     use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindowAsync, SW_HIDE};
 
+    ALLOW_SHOW.store(false, Ordering::SeqCst);
     unsafe {
         ShowWindowAsync(hwnd as HWND, SW_HIDE);
     }
 }
 
 #[cfg(not(windows))]
-fn hide_window_now(_hwnd: isize) {}
+pub(crate) fn hide_window_now(_hwnd: isize) {}
 
 fn main() -> eframe::Result<()> {
     let instance = SingleInstance::new("com.kohifish.gpaprogram")
@@ -164,11 +224,15 @@ fn main() -> eframe::Result<()> {
 
     let (sys_tx, sys_rx) = mpsc::channel::<SystemEvent>();
 
+    let saved_size = app::load_saved_window_size();
+    let initial_size = saved_size.unwrap_or(app::DEFAULT_WINDOW_SIZE);
+
     let options = eframe::NativeOptions {
+        persist_window: false,
         viewport: egui::ViewportBuilder::default()
             .with_title("Grade Menu")
-            .with_inner_size([420.0, 580.0])
-            .with_min_inner_size([360.0, 480.0])
+            .with_inner_size(initial_size)
+            .with_min_inner_size(app::MIN_WINDOW_SIZE)
             .with_resizable(true)
             .with_decorations(false)
             .with_transparent(true)
@@ -186,6 +250,7 @@ fn main() -> eframe::Result<()> {
         Box::new(move |cc| {
             let hwnd = extract_hwnd(cc);
             if let Some(h) = hwnd {
+                install_window_hook(h);
                 hide_window_now(h);
             }
 
@@ -249,7 +314,14 @@ fn main() -> eframe::Result<()> {
                 }
             });
 
-            Ok(Box::new(GradeMenuApp::new(cc, rt_handle, sys_rx, hwnd)))
+            Ok(Box::new(GradeMenuApp::new(
+                cc,
+                rt_handle,
+                sys_rx,
+                hwnd,
+                initial_size,
+                saved_size.is_some(),
+            )))
         }),
     )
 }
