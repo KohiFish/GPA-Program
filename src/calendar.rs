@@ -171,7 +171,32 @@ pub fn today_local() -> SimpleDate {
         })
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+pub fn today_local() -> SimpleDate {
+    let mut now: libc::time_t = 0;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let local_ok = unsafe {
+        libc::time(&mut now);
+        !libc::localtime_r(&now, &mut tm).is_null()
+    };
+    if local_ok {
+        if let Some(d) = SimpleDate::new(
+            tm.tm_year + 1900,
+            (tm.tm_mon + 1) as u8,
+            tm.tm_mday as u8,
+        ) {
+            return d;
+        }
+    }
+
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    SimpleDate::from_days(secs.div_euclid(86_400))
+}
+
+#[cfg(not(any(windows, unix)))]
 pub fn today_local() -> SimpleDate {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

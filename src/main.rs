@@ -6,33 +6,63 @@ mod hac;
 mod models;
 mod theme;
 
-use app::{GradeMenuApp, SystemEvent};
+use app::GradeMenuApp;
 use eframe::egui;
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager};
-use muda::{Menu, MenuEvent, MenuItem};
+use muda::{Menu, MenuEvent, MenuId, MenuItem};
+#[cfg(windows)]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use single_instance::SingleInstance;
-use std::sync::mpsc;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use tray_icon::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
 const ICON_PNG: &[u8] = include_bytes!("../icon.png");
 
-fn load_icons() -> (tray_icon::Icon, egui::IconData) {
-    let img = image::load_from_memory(ICON_PNG)
-        .expect("invalid icon.png")
-        .into_rgba8();
-    let (width, height) = img.dimensions();
-    let rgba = img.into_raw();
+fn build_tray_rgba(img: &image::DynamicImage, target_px: Option<u32>) -> (Vec<u8>, u32, u32) {
+    let rgba_img = match target_px {
+        Some(sz) => img
+            .resize_exact(sz, sz, image::imageops::FilterType::Lanczos3)
+            .into_rgba8(),
+        None => img.to_rgba8(),
+    };
+    let (width, height) = rgba_img.dimensions();
+    (rgba_img.into_raw(), width, height)
+}
 
+fn load_icons() -> (tray_icon::Icon, egui::IconData) {
+    let img = image::load_from_memory(ICON_PNG).expect("invalid icon.png");
+
+    #[cfg(target_os = "macos")]
+    let tray_target_px = Some(36);
+    #[cfg(not(target_os = "macos"))]
+    let tray_target_px = None;
+
+    let (tray_rgba, tray_w, tray_h) = build_tray_rgba(&img, tray_target_px);
     let tray_icon =
-        tray_icon::Icon::from_rgba(rgba.clone(), width, height).expect("failed to build tray icon");
+        tray_icon::Icon::from_rgba(tray_rgba, tray_w, tray_h).expect("failed to build tray icon");
+
+    let win_img = img.into_rgba8();
+    let (width, height) = win_img.dimensions();
     let window_icon = egui::IconData {
-        rgba,
+        rgba: win_img.into_raw(),
         width,
         height,
     };
     (tray_icon, window_icon)
+}
+
+fn resolve_autostart_path(exe: &Path, prefer_macos_bundle: bool) -> PathBuf {
+    if prefer_macos_bundle {
+        for ancestor in exe.ancestors() {
+            if ancestor.extension().and_then(|e| e.to_str()) == Some("app") {
+                return ancestor.to_path_buf();
+            }
+        }
+    }
+    exe.to_path_buf()
 }
 
 fn configure_autostart() {
@@ -40,7 +70,8 @@ fn configure_autostart() {
         return;
     }
     if let Ok(exe) = std::env::current_exe() {
-        if let Some(exe_str) = exe.to_str() {
+        let target = resolve_autostart_path(&exe, cfg!(target_os = "macos"));
+        if let Some(exe_str) = target.to_str() {
             if let Ok(auto) = auto_launch::AutoLaunchBuilder::new()
                 .set_app_name("Grade Menu")
                 .set_app_path(exe_str)
@@ -50,6 +81,80 @@ fn configure_autostart() {
             }
         }
     }
+}
+
+fn compute_menubar_window_pos(
+    icon_pos: (f64, f64),
+    icon_size: (u32, u32),
+    scale_factor: f32,
+    window_size: [f32; 2],
+    monitor_size: Option<[f32; 2]>,
+) -> Option<egui::Pos2> {
+    if icon_size.0 == 0 && icon_size.1 == 0 {
+        return None;
+    }
+    let scale = (scale_factor.max(1.0)) as f64;
+    let center_x = (icon_pos.0 + icon_size.0 as f64 * 0.5) / scale;
+    let bottom_y = (icon_pos.1 + icon_size.1 as f64) / scale;
+
+    let mut x = (center_x as f32 - window_size[0] * 0.5).max(8.0);
+    if let Some([mon_w, _]) = monitor_size {
+        if mon_w > window_size[0] + 16.0 {
+            x = x.min(mon_w - window_size[0] - 8.0);
+        }
+    }
+    let y = (bottom_y as f32 + 6.0).max(28.0);
+    Some(egui::pos2(x, y))
+}
+
+fn build_tray_menu() -> (Menu, MenuId, MenuId) {
+    let tray_menu = Menu::new();
+    let show_item = MenuItem::new("Show / Hide", true, None);
+    let quit_item = MenuItem::new("Quit", true, None);
+    let show_id = show_item.id().clone();
+    let quit_id = quit_item.id().clone();
+    let _ = tray_menu.append(&show_item);
+    let _ = tray_menu.append(&quit_item);
+    (tray_menu, show_id, quit_id)
+}
+
+fn toggle_viewport_window(
+    ctx: &egui::Context,
+    visible: &AtomicBool,
+    window_size: &Mutex<[f32; 2]>,
+    anchor: Option<tray_icon::Rect>,
+) {
+    let was_visible = visible.fetch_xor(true, Ordering::SeqCst);
+    let now_visible = !was_visible;
+
+    if now_visible {
+        if let Some(rect) = anchor {
+            let size = window_size
+                .lock()
+                .map(|g| *g)
+                .unwrap_or(app::DEFAULT_WINDOW_SIZE);
+            let monitor = ctx.input(|i| i.viewport().monitor_size.map(|v| [v.x, v.y]));
+            if let Some(pos) = compute_menubar_window_pos(
+                (rect.position.x, rect.position.y),
+                (rect.size.width, rect.size.height),
+                ctx.pixels_per_point(),
+                size,
+                monitor,
+            ) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
+            }
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    } else {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    }
+    ctx.request_repaint();
+}
+
+fn close_viewport_window(ctx: &egui::Context) {
+    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    ctx.request_repaint();
 }
 
 #[cfg(windows)]
@@ -67,7 +172,7 @@ fn extract_hwnd(_cc: &eframe::CreationContext<'_>) -> Option<isize> {
 }
 
 #[cfg(windows)]
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::AtomicIsize;
 
 #[cfg(windows)]
 static ALLOW_SHOW: AtomicBool = AtomicBool::new(false);
@@ -200,34 +305,81 @@ fn main() -> eframe::Result<()> {
 
     let (tray_icon_img, window_icon) = load_icons();
 
-    let tray_menu = Menu::new();
-    let show_item = MenuItem::new("Show / Hide", true, None);
-    let quit_item = MenuItem::new("Quit", true, None);
-    let show_id = show_item.id().clone();
-    let quit_id = quit_item.id().clone();
-    let _ = tray_menu.append(&show_item);
-    let _ = tray_menu.append(&quit_item);
+    #[cfg(windows)]
+    let (startup_tray, menu_ids, start_visible) = {
+        let (tray_menu, show_id, quit_id) = build_tray_menu();
+        let tray = TrayIconBuilder::new()
+            .with_menu(Box::new(tray_menu))
+            .with_tooltip("Grade Menu (Ctrl+Alt+1)")
+            .with_icon(tray_icon_img)
+            .build()
+            .expect("failed to build system tray icon");
+        (Some(tray), Some((show_id, quit_id)), false)
+    };
 
-    let _tray = TrayIconBuilder::new()
-        .with_menu(Box::new(tray_menu))
-        .with_tooltip("Grade Menu (Ctrl+Alt+1)")
-        .with_icon(tray_icon_img)
-        .build()
-        .expect("failed to build system tray icon");
+    #[cfg(target_os = "linux")]
+    let (startup_tray, menu_ids, start_visible) = {
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Option<(MenuId, MenuId)>>();
+        std::thread::spawn(move || {
+            if gtk::init().is_err() {
+                eprintln!("Failed to initialize GTK for Linux system tray");
+                let _ = ready_tx.send(None);
+                return;
+            }
+            let (tray_menu, show_id, quit_id) = build_tray_menu();
+            match TrayIconBuilder::new()
+                .with_menu(Box::new(tray_menu))
+                .with_tooltip("Grade Menu (Ctrl+Alt+1)")
+                .with_icon(tray_icon_img)
+                .build()
+            {
+                Ok(_tray) => {
+                    let _ = ready_tx.send(Some((show_id, quit_id)));
+                    gtk::main();
+                }
+                Err(err) => {
+                    eprintln!("Failed to build Linux system tray icon: {err}");
+                    let _ = ready_tx.send(None);
+                }
+            }
+        });
+        let ids = ready_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .ok()
+            .flatten();
+        let start_visible = ids.is_none();
+        (None::<tray_icon::TrayIcon>, ids, start_visible)
+    };
 
-    let hotkey_manager = GlobalHotKeyManager::new().expect("failed to create hotkey manager");
-    let hotkey = HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::Digit1);
-    if let Err(err) = hotkey_manager.register(hotkey) {
-        eprintln!("Registration failed for global shortcut: {err}");
-    }
-    let hotkey_id = hotkey.id();
+    #[cfg(target_os = "macos")]
+    let mut macos_tray_icon = Some(tray_icon_img);
+    #[cfg(target_os = "macos")]
+    let start_visible = false;
 
-    let (sys_tx, sys_rx) = mpsc::channel::<SystemEvent>();
+    let (_hotkey_manager, hotkey_id) = match GlobalHotKeyManager::new() {
+        Ok(manager) => {
+            let hotkey = HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::Digit1);
+            if let Err(err) = manager.register(hotkey) {
+                eprintln!("Registration failed for global shortcut: {err}");
+                (Some(manager), None)
+            } else {
+                let id = hotkey.id();
+                (Some(manager), Some(id))
+            }
+        }
+        Err(err) => {
+            eprintln!("Failed to create global hotkey manager: {err}");
+            (None, None)
+        }
+    };
 
     let saved_size = app::load_saved_window_size();
     let initial_size = saved_size.unwrap_or(app::DEFAULT_WINDOW_SIZE);
+    let window_visible = Arc::new(AtomicBool::new(start_visible));
+    let shared_window_size = Arc::new(Mutex::new(initial_size));
 
-    let options = eframe::NativeOptions {
+    #[allow(unused_mut)]
+    let mut options = eframe::NativeOptions {
         persist_window: false,
         viewport: egui::ViewportBuilder::default()
             .with_title("Grade Menu")
@@ -237,10 +389,18 @@ fn main() -> eframe::Result<()> {
             .with_decorations(false)
             .with_transparent(true)
             .with_always_on_top()
-            .with_visible(false)
+            .with_visible(start_visible)
             .with_icon(window_icon),
         ..Default::default()
     };
+
+    #[cfg(target_os = "macos")]
+    {
+        use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
+        options.event_loop_builder = Some(Box::new(|builder| {
+            builder.with_activation_policy(ActivationPolicy::Accessory);
+        }));
+    }
 
     let rt_handle = rt.handle().clone();
 
@@ -254,74 +414,153 @@ fn main() -> eframe::Result<()> {
                 hide_window_now(h);
             }
 
-            let ctx_hk = cc.egui_ctx.clone();
-            let tx_hk = sys_tx.clone();
-            std::thread::spawn(move || {
-                let rx = GlobalHotKeyEvent::receiver();
-                while let Ok(ev) = rx.recv() {
-                    if ev.id == hotkey_id && ev.state == global_hotkey::HotKeyState::Pressed {
-                        if let Some(h) = hwnd {
-                            toggle_window(h, &ctx_hk);
-                        } else {
-                            let _ = tx_hk.send(SystemEvent::ToggleVisible);
-                            ctx_hk.request_repaint();
-                        }
+            #[cfg(target_os = "macos")]
+            let (tray, menu_ids) = {
+                let (tray_menu, show_id, quit_id) = build_tray_menu();
+                let icon = macos_tray_icon
+                    .take()
+                    .expect("macOS tray icon already consumed");
+                match TrayIconBuilder::new()
+                    .with_menu(Box::new(tray_menu))
+                    .with_menu_on_left_click(false)
+                    .with_tooltip("Grade Menu (⌃⌥1)")
+                    .with_icon(icon)
+                    .build()
+                {
+                    Ok(t) => (Some(t), Some((show_id, quit_id))),
+                    Err(err) => {
+                        eprintln!("Failed to build macOS menu bar icon: {err}");
+                        window_visible.store(true, Ordering::SeqCst);
+                        cc.egui_ctx
+                            .send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        (None, None)
                     }
                 }
-            });
+            };
 
-            let ctx_menu = cc.egui_ctx.clone();
-            let tx_menu = sys_tx.clone();
-            std::thread::spawn(move || {
-                let rx = MenuEvent::receiver();
-                while let Ok(ev) = rx.recv() {
-                    if ev.id == show_id {
-                        if let Some(h) = hwnd {
-                            toggle_window(h, &ctx_menu);
-                        } else {
-                            let _ = tx_menu.send(SystemEvent::ToggleVisible);
-                            ctx_menu.request_repaint();
-                        }
-                    } else if ev.id == quit_id {
-                        if let Some(h) = hwnd {
-                            close_window(h);
-                        } else {
-                            let _ = tx_menu.send(SystemEvent::Quit);
-                            ctx_menu.request_repaint();
-                        }
-                    }
-                }
-            });
+            #[cfg(not(target_os = "macos"))]
+            let tray = startup_tray;
 
-            let ctx_tray = cc.egui_ctx.clone();
-            let tx_tray = sys_tx.clone();
-            std::thread::spawn(move || {
-                let rx = TrayIconEvent::receiver();
-                while let Ok(ev) = rx.recv() {
-                    if let TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    } = ev
-                    {
-                        if let Some(h) = hwnd {
-                            toggle_window(h, &ctx_tray);
-                        } else {
-                            let _ = tx_tray.send(SystemEvent::ToggleVisible);
-                            ctx_tray.request_repaint();
+            if let Some(hotkey_id) = hotkey_id {
+                let ctx_hk = cc.egui_ctx.clone();
+                let vis_hk = window_visible.clone();
+                let size_hk = shared_window_size.clone();
+                std::thread::spawn(move || {
+                    let rx = GlobalHotKeyEvent::receiver();
+                    while let Ok(ev) = rx.recv() {
+                        if ev.id == hotkey_id && ev.state == global_hotkey::HotKeyState::Pressed {
+                            if let Some(h) = hwnd {
+                                toggle_window(h, &ctx_hk);
+                            } else {
+                                toggle_viewport_window(&ctx_hk, &vis_hk, &size_hk, None);
+                            }
                         }
                     }
-                }
-            });
+                });
+            }
+
+            if let Some((show_id, quit_id)) = menu_ids {
+                let ctx_menu = cc.egui_ctx.clone();
+                let vis_menu = window_visible.clone();
+                let size_menu = shared_window_size.clone();
+                std::thread::spawn(move || {
+                    let rx = MenuEvent::receiver();
+                    while let Ok(ev) = rx.recv() {
+                        if ev.id == show_id {
+                            if let Some(h) = hwnd {
+                                toggle_window(h, &ctx_menu);
+                            } else {
+                                toggle_viewport_window(&ctx_menu, &vis_menu, &size_menu, None);
+                            }
+                        } else if ev.id == quit_id {
+                            if let Some(h) = hwnd {
+                                close_window(h);
+                            } else {
+                                close_viewport_window(&ctx_menu);
+                            }
+                        }
+                    }
+                });
+
+                let ctx_tray = cc.egui_ctx.clone();
+                let vis_tray = window_visible.clone();
+                let size_tray = shared_window_size.clone();
+                std::thread::spawn(move || {
+                    let rx = TrayIconEvent::receiver();
+                    while let Ok(ev) = rx.recv() {
+                        if let TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            rect,
+                            ..
+                        } = ev
+                        {
+                            if let Some(h) = hwnd {
+                                toggle_window(h, &ctx_tray);
+                            } else {
+                                #[cfg(target_os = "macos")]
+                                let anchor = Some(rect);
+                                #[cfg(not(target_os = "macos"))]
+                                let anchor = {
+                                    let _ = rect;
+                                    None
+                                };
+                                toggle_viewport_window(&ctx_tray, &vis_tray, &size_tray, anchor);
+                            }
+                        }
+                    }
+                });
+            }
 
             Ok(Box::new(GradeMenuApp::new(
                 cc,
                 rt_handle,
-                sys_rx,
+                window_visible,
+                shared_window_size,
                 hwnd,
                 initial_size,
                 saved_size.is_some(),
+                tray,
             )))
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_tray_rgba_resizes_for_macos_menubar() {
+        let img = image::load_from_memory(ICON_PNG).expect("invalid icon.png");
+        let (rgba, w, h) = build_tray_rgba(&img, Some(36));
+        assert_eq!((w, h), (36, 36));
+        assert_eq!(rgba.len(), 36 * 36 * 4);
+    }
+
+    #[test]
+    fn resolve_autostart_path_prefers_app_bundle_on_macos() {
+        let p = Path::new("/Applications/Grade Menu.app/Contents/MacOS/grade-menu");
+        assert_eq!(
+            resolve_autostart_path(p, true),
+            PathBuf::from("/Applications/Grade Menu.app")
+        );
+        assert_eq!(resolve_autostart_path(p, false), p.to_path_buf());
+    }
+
+    #[test]
+    fn compute_menubar_window_pos_anchors_below_icon_and_clamps() {
+        let pos = compute_menubar_window_pos(
+            (2800.0, 0.0),
+            (44, 44),
+            2.0,
+            [400.0, 550.0],
+            Some([1512.0, 982.0]),
+        )
+        .expect("expected position");
+        // Right edge clamped inside 1512 - 400 - 8 = 1104
+        assert_eq!(pos.x, 1104.0);
+        assert_eq!(pos.y, 28.0);
+        assert!(compute_menubar_window_pos((0.0, 0.0), (0, 0), 2.0, [400.0, 550.0], None).is_none());
+    }
 }

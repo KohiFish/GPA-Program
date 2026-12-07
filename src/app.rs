@@ -1,10 +1,10 @@
 use crate::calendar::{
     CalendarEvent, CalendarSource, SimpleDate, build_merged_calendar_events, today_local,
 };
-use crate::hac::{HacClient, HacData};
+use crate::hac::{HacClient, HacData, MarkingPeriodGrades};
 use crate::models::{
-    Category, Course, CourseTier, District, HomeworkItem, StudentProfile, TranscriptData,
-    WhatIfItem, calc_gpa, calc_grade, fmt_num, norm,
+    Category, Course, CourseTier, District, HomeworkItem, MarkingPeriod, StudentProfile,
+    TranscriptData, WhatIfItem, calc_gpa, calc_grade, fmt_num, norm,
 };
 pub use crate::theme::{
     CustomColorMode, CustomThemeConfig, DEFAULT_ACCENT_BLUE, GradeColorsConfig, HomePageConfig,
@@ -20,8 +20,9 @@ use eframe::egui::{
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 
 const DISTRICTS_JSON: &str = include_str!("../district.json");
 
@@ -65,14 +66,21 @@ pub fn save_window_size(size: [f32; 2]) {
     }
 }
 
-pub enum SystemEvent {
-    ToggleVisible,
-    Quit,
-}
-
 enum FetchResult {
     Success(HacData),
-    Error { message: String, auto_login: bool },
+    Error {
+        message: String,
+        auto_login: bool,
+    },
+    MarkingPeriodSuccess {
+        request_id: u64,
+        result: MarkingPeriodGrades,
+    },
+    MarkingPeriodError {
+        request_id: u64,
+        requested_value: String,
+        message: String,
+    },
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -112,7 +120,8 @@ enum CalendarFilter {
 }
 
 struct DetailState {
-    course_index: usize,
+    course: Course,
+    mp_label: Option<String>,
     editing: bool,
     open_categories: HashSet<String>,
     last_key: String,
@@ -125,7 +134,7 @@ struct DetailState {
 }
 
 impl DetailState {
-    fn new(course_index: usize, course: &Course) -> Self {
+    fn new(course: &Course, mp_label: Option<String>) -> Self {
         let mut next_id = 1;
         let mut items = Vec::with_capacity(course.assignments.len());
         let mut earned_inputs = HashMap::new();
@@ -140,7 +149,8 @@ impl DetailState {
         }
 
         Self {
-            course_index,
+            course: course.clone(),
+            mp_label,
             editing: false,
             open_categories: HashSet::new(),
             last_key: String::new(),
@@ -161,15 +171,16 @@ impl DetailState {
 pub struct GradeMenuApp {
     rt: tokio::runtime::Handle,
     hac: Arc<HacClient>,
-    sys_rx: Receiver<SystemEvent>,
     hwnd: Option<isize>,
     fetch_tx: Sender<FetchResult>,
     fetch_rx: Receiver<FetchResult>,
-    window_visible: bool,
+    window_visible: Arc<AtomicBool>,
     startup_hidden_done: bool,
     last_window_size: [f32; 2],
+    shared_window_size: Arc<Mutex<[f32; 2]>>,
     window_size_tweaked: bool,
     window_size_dirty: bool,
+    _tray: Option<tray_icon::TrayIcon>,
 
     theme_mode: ThemeMode,
     accent_color: Color32,
@@ -195,6 +206,12 @@ pub struct GradeMenuApp {
     connection_status: String,
     courses_status: String,
     courses: Vec<Course>,
+    marking_periods: Vec<MarkingPeriod>,
+    current_marking_period: Option<String>,
+    selected_marking_period: Option<String>,
+    mp_courses: HashMap<String, Vec<Course>>,
+    mp_loading: Option<String>,
+    mp_request_id: u64,
     transcript: TranscriptData,
     student_profile: StudentProfile,
     show_past_credits: bool,
@@ -220,10 +237,12 @@ impl GradeMenuApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         rt: tokio::runtime::Handle,
-        sys_rx: Receiver<SystemEvent>,
+        window_visible: Arc<AtomicBool>,
+        shared_window_size: Arc<Mutex<[f32; 2]>>,
         hwnd: Option<isize>,
         initial_size: [f32; 2],
         window_size_tweaked: bool,
+        tray: Option<tray_icon::TrayIcon>,
     ) -> Self {
         configure_fonts(&cc.egui_ctx);
 
@@ -328,15 +347,16 @@ impl GradeMenuApp {
         let mut app = Self {
             rt,
             hac: Arc::new(HacClient::new()),
-            sys_rx,
             hwnd,
             fetch_tx,
             fetch_rx,
-            window_visible: false,
+            window_visible,
             startup_hidden_done: false,
             last_window_size: initial_size,
+            shared_window_size,
             window_size_tweaked,
             window_size_dirty: false,
+            _tray: tray,
             theme_mode,
             accent_color,
             custom_theme,
@@ -359,6 +379,12 @@ impl GradeMenuApp {
             connection_status: String::new(),
             courses_status: String::new(),
             courses: Vec::new(),
+            marking_periods: MarkingPeriod::defaults(),
+            current_marking_period: None,
+            selected_marking_period: None,
+            mp_courses: HashMap::new(),
+            mp_loading: None,
+            mp_request_id: 0,
             transcript: TranscriptData::default(),
             student_profile: StudentProfile::default(),
             show_past_credits: false,
@@ -419,6 +445,81 @@ impl GradeMenuApp {
         raw.trim_end_matches('/').to_string()
     }
 
+    fn active_marking_period_value(&self) -> Option<&str> {
+        self.selected_marking_period
+            .as_deref()
+            .or(self.current_marking_period.as_deref())
+            .or_else(|| self.marking_periods.first().map(|p| p.value.as_str()))
+    }
+
+    fn marking_period_label(&self, value: &str) -> String {
+        self.marking_periods
+            .iter()
+            .find(|p| p.value == value)
+            .map(|p| p.label.clone())
+            .unwrap_or_else(|| value.to_string())
+    }
+
+    fn displayed_courses(&self) -> &[Course] {
+        if let Some(active) = self.active_marking_period_value() {
+            if let Some(list) = self.mp_courses.get(active) {
+                return list.as_slice();
+            }
+            if self.current_marking_period.as_deref() == Some(active)
+                || self.current_marking_period.is_none()
+            {
+                return &self.courses;
+            }
+            return &[];
+        }
+        &self.courses
+    }
+
+    fn select_marking_period(&mut self, ctx: &egui::Context, mp_value: String) {
+        self.selected_marking_period = Some(mp_value.clone());
+        self.detail = None;
+        self.courses_status.clear();
+
+        if self.mp_courses.contains_key(&mp_value) {
+            self.mp_request_id += 1;
+            self.mp_loading = None;
+        } else if !self.loading {
+            self.start_marking_period_fetch(ctx, mp_value);
+        }
+    }
+
+    fn start_marking_period_fetch(&mut self, ctx: &egui::Context, mp_value: String) {
+        let url = self.active_district_url();
+        if url.is_empty() {
+            return;
+        }
+
+        self.mp_request_id += 1;
+        let request_id = self.mp_request_id;
+        self.mp_loading = Some(mp_value.clone());
+        self.courses_status.clear();
+
+        let hac = Arc::clone(&self.hac);
+        let tx = self.fetch_tx.clone();
+        let ctx = ctx.clone();
+        let user = self.username.clone();
+        let pass = self.password.clone();
+
+        self.rt.spawn(async move {
+            let res = hac.fetch_marking_period(&url, &user, &pass, &mp_value).await;
+            let msg = match res {
+                Ok(result) => FetchResult::MarkingPeriodSuccess { request_id, result },
+                Err(err) => FetchResult::MarkingPeriodError {
+                    request_id,
+                    requested_value: mp_value,
+                    message: err.to_string(),
+                },
+            };
+            let _ = tx.send(msg);
+            ctx.request_repaint();
+        });
+    }
+
     fn start_fetch(&mut self, ctx: &egui::Context, auto_login: bool) {
         let url = self.active_district_url();
         if url.is_empty() {
@@ -435,7 +536,7 @@ impl GradeMenuApp {
         } else if self.screen == Screen::Login {
             self.connection_status = "Connecting...".to_string();
         } else {
-            self.courses_status = "Refreshing...".to_string();
+            self.courses_status.clear();
         }
 
         let hac = Arc::clone(&self.hac);
@@ -443,9 +544,16 @@ impl GradeMenuApp {
         let ctx = ctx.clone();
         let user = self.username.clone();
         let pass = self.password.clone();
+        let requested_mp = if !auto_login && self.screen == Screen::Main {
+            self.selected_marking_period.clone()
+        } else {
+            None
+        };
 
         self.rt.spawn(async move {
-            let res = hac.fetch_grades(&url, &user, &pass).await;
+            let res = hac
+                .fetch_grades(&url, &user, &pass, requested_mp.as_deref())
+                .await;
             let msg = match res {
                 Ok(courses) => FetchResult::Success(courses),
                 Err(err) => FetchResult::Error {
@@ -458,31 +566,38 @@ impl GradeMenuApp {
         });
     }
 
-    fn handle_background_events(&mut self, ctx: &egui::Context) {
-        while let Ok(ev) = self.sys_rx.try_recv() {
-            match ev {
-                SystemEvent::ToggleVisible => {
-                    self.window_visible = !self.window_visible;
-                    ctx.send_viewport_cmd(ViewportCommand::Visible(self.window_visible));
-                    if self.window_visible {
-                        ctx.send_viewport_cmd(ViewportCommand::Focus);
-                    }
-                }
-                SystemEvent::Quit => {
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
-                }
-            }
-        }
-
+    fn handle_background_events(&mut self, _ctx: &egui::Context) {
         while let Ok(res) = self.fetch_rx.try_recv() {
-            self.loading = false;
             match res {
                 FetchResult::Success(data) => {
-                    self.courses_status = if data.courses.is_empty() {
-                        "No classes were found on the HAC assignments page.".to_string()
+                    self.loading = false;
+                    self.courses_status.clear();
+                    self.mp_courses.clear();
+                    self.mp_loading = None;
+                    self.mp_request_id += 1;
+
+                    self.marking_periods = if data.marking_periods.is_empty() {
+                        MarkingPeriod::defaults()
                     } else {
-                        format!("Loaded {} classes.", data.courses.len())
+                        data.marking_periods
                     };
+                    self.current_marking_period = data
+                        .current_marking_period
+                        .or_else(|| self.marking_periods.first().map(|p| p.value.clone()));
+
+                    if let Some(cur) = &self.current_marking_period {
+                        self.mp_courses.insert(cur.clone(), data.courses.clone());
+                    }
+
+                    if let (Some(sel_mp), Some(sel_courses)) =
+                        (data.selected_marking_period, data.selected_courses)
+                    {
+                        self.mp_courses.insert(sel_mp.clone(), sel_courses);
+                        self.selected_marking_period = Some(sel_mp);
+                    } else {
+                        self.selected_marking_period = self.current_marking_period.clone();
+                    }
+
                     self.courses = data.courses;
                     self.transcript = data.transcript;
                     self.calendar_events = data.calendar_events;
@@ -498,12 +613,48 @@ impl GradeMenuApp {
                     message,
                     auto_login,
                 } => {
+                    self.loading = false;
                     if auto_login {
                         self.connection_status.clear();
                     } else if self.screen == Screen::Login {
                         self.connection_status = format!("Failed: {message}");
                     } else {
                         self.courses_status = format!("Refresh failed: {message}");
+                    }
+                }
+                FetchResult::MarkingPeriodSuccess { request_id, result } => {
+                    if !result.marking_periods.is_empty() {
+                        self.marking_periods = result.marking_periods;
+                    }
+                    self.mp_courses
+                        .insert(result.requested_value.clone(), result.courses.clone());
+                    if let Some(active) = &result.active_value {
+                        self.mp_courses
+                            .insert(active.clone(), result.courses.clone());
+                        if self.current_marking_period.as_deref() == Some(active.as_str()) {
+                            self.courses = result.courses;
+                        }
+                    }
+                    if request_id == self.mp_request_id {
+                        self.mp_loading = None;
+                        self.courses_status.clear();
+                        if let Some(active) = result.active_value
+                            && self.selected_marking_period.as_deref()
+                                == Some(result.requested_value.as_str())
+                        {
+                            self.selected_marking_period = Some(active);
+                        }
+                    }
+                }
+                FetchResult::MarkingPeriodError {
+                    request_id,
+                    requested_value,
+                    message,
+                } => {
+                    if request_id == self.mp_request_id {
+                        self.mp_loading = None;
+                        let label = self.marking_period_label(&requested_value);
+                        self.courses_status = format!("Failed to load {label}: {message}");
                     }
                 }
             }
@@ -551,11 +702,12 @@ impl GradeMenuApp {
                             theme.bg_ghost_hover,
                             Vec2::new(28.0, 24.0),
                         );
-                        if hide_btn
-                            .on_hover_text("Hide to tray (Ctrl+Alt+1)")
-                            .clicked()
-                        {
-                            self.window_visible = false;
+                        #[cfg(target_os = "macos")]
+                        let hide_hover = "Hide to menu bar (⌃⌥1)";
+                        #[cfg(not(target_os = "macos"))]
+                        let hide_hover = "Hide to tray (Ctrl+Alt+1)";
+                        if hide_btn.on_hover_text(hide_hover).clicked() {
+                            self.window_visible.store(false, Ordering::SeqCst);
                             hide_window(self.hwnd, ctx);
                         }
                     });
@@ -678,18 +830,43 @@ impl GradeMenuApp {
                     "Select your district".to_string()
                 };
 
-                let btn_resp = accent_button(
-                    ui,
-                    &district_label,
-                    14.0,
-                    Some(Vec2::new(ui.available_width(), 40.0)),
-                    true,
-                    theme,
+                let tri_radius = 4.0_f32;
+                let tri_gap = 7.0_f32;
+                let padding = Vec2::new(12.0, 6.0);
+                let galley = ui.painter().layout_no_wrap(
+                    district_label.clone(),
+                    bold_font(14.0),
+                    theme.accent_text,
+                );
+                let content_w = galley.size().x + tri_gap + tri_radius * 2.0;
+                let desired = Vec2::new(
+                    ui.available_width().max(content_w + padding.x * 2.0),
+                    40.0_f32.max(galley.size().y + padding.y * 2.0),
+                );
+                let (rect, btn_resp) = ui.allocate_exact_size(desired, egui::Sense::click());
+                let fill = if btn_resp.is_pointer_button_down_on() {
+                    theme.accent_active
+                } else if btn_resp.hovered() {
+                    theme.accent_hover
+                } else {
+                    theme.accent
+                };
+                if btn_resp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                ui.painter()
+                    .rect_filled(rect, CornerRadius::same(theme.button_radius), fill);
+                let start_x = rect.center().x - content_w * 0.5;
+                let text_w = galley.size().x;
+                ui.painter().galley(
+                    Pos2::new(start_x, rect.center().y - galley.size().y * 0.5),
+                    galley,
+                    theme.accent_text,
                 );
                 draw_triangle(
                     ui.painter(),
-                    Pos2::new(btn_resp.rect.right() - 18.0, btn_resp.rect.center().y),
-                    4.5,
+                    Pos2::new(start_x + text_w + tri_gap + tri_radius, rect.center().y + 0.5),
+                    tri_radius,
                     !self.dropdown_open,
                     theme.accent_text,
                 );
@@ -1047,7 +1224,11 @@ impl GradeMenuApp {
                             });
                             if let Some(idx) = open_course {
                                 self.active_tab = Tab::Grades;
-                                self.detail = Some(DetailState::new(idx, &self.courses[idx]));
+                                let cur_label = self
+                                    .current_marking_period
+                                    .as_deref()
+                                    .map(|v| self.marking_period_label(v));
+                                self.detail = Some(DetailState::new(&self.courses[idx], cur_label));
                             }
                             ui.add_space(10.0);
                         }
@@ -1352,22 +1533,48 @@ impl GradeMenuApp {
             });
         });
 
+        ui.add_space(8.0);
+        if let Some(clicked_mp) = self.draw_marking_period_bar(ui, theme) {
+            self.select_marking_period(ctx, clicked_mp);
+        }
         ui.add_space(6.0);
+
         if !self.courses_status.is_empty() {
             ui.label(
                 RichText::new(&self.courses_status)
                     .size(12.5)
-                    .color(theme.text_muted),
+                    .color(theme.pct_f),
             );
             ui.add_space(6.0);
         }
+
+        let active_mp = self.active_marking_period_value().map(str::to_string);
+        let active_label = active_mp
+            .as_deref()
+            .map(|v| self.marking_period_label(v))
+            .unwrap_or_else(|| "MP1".to_string());
+        let is_mp_loading = active_mp.is_some() && self.mp_loading == active_mp;
+        let displayed = self.displayed_courses();
 
         let mut clicked_idx = None;
         ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                if displayed.is_empty() {
+                    let empty_msg = if is_mp_loading {
+                        format!("Loading {active_label}...")
+                    } else if self.loading {
+                        "Loading classes...".to_string()
+                    } else {
+                        format!("No classes found for {active_label}.")
+                    };
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(empty_msg).size(13.0).color(theme.text_muted));
+                    return;
+                }
+
                 let card_w = (ui.available_width() - 8.0).max(160.0);
-                for (idx, course) in self.courses.iter().enumerate() {
+                for (idx, course) in displayed.iter().enumerate() {
                     let title = if !course.title.is_empty() {
                         &course.title
                     } else if !course.full_name.is_empty() {
@@ -1449,15 +1656,89 @@ impl GradeMenuApp {
             });
 
         if let Some(idx) = clicked_idx {
-            self.detail = Some(DetailState::new(idx, &self.courses[idx]));
+            let course = self.displayed_courses()[idx].clone();
+            self.detail = Some(DetailState::new(&course, Some(active_label)));
         }
+    }
+
+    fn draw_marking_period_bar(&self, ui: &mut egui::Ui, theme: &ThemePalette) -> Option<String> {
+        let count = self.marking_periods.len();
+        if count == 0 {
+            return None;
+        }
+        let active_value = self.active_marking_period_value();
+        let outer_radius = if self.theme_mode == ThemeMode::Custom {
+            theme.card_radius
+        } else {
+            12
+        };
+        let inner_radius = outer_radius.saturating_sub(2);
+        let mut clicked: Option<String> = None;
+
+        let mut frame = Frame::NONE
+            .fill(theme.bg_card)
+            .corner_radius(CornerRadius::same(outer_radius))
+            .inner_margin(Margin::same(3));
+        if theme.border_width > 0.0 {
+            frame = frame.stroke(Stroke::new(theme.border_width, theme.divider));
+        }
+
+        frame.show(ui, |ui| {
+            let total_w = ui.available_width().max(120.0);
+            let gap = 3.0;
+            let seg_w = ((total_w - gap * (count.saturating_sub(1) as f32)) / count as f32)
+                .max(36.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for mp in &self.marking_periods {
+                    let is_active = active_value == Some(mp.value.as_str());
+                    let (rect, resp) =
+                        ui.allocate_exact_size(Vec2::new(seg_w, 28.0), egui::Sense::click());
+                    if is_active {
+                        ui.painter().rect_filled(
+                            rect,
+                            CornerRadius::same(inner_radius),
+                            theme.accent,
+                        );
+                    } else if resp.hovered() {
+                        ui.painter().rect_filled(
+                            rect,
+                            CornerRadius::same(inner_radius),
+                            theme.bg_card_hover,
+                        );
+                    }
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    let text_color = if is_active {
+                        theme.accent_text
+                    } else if resp.hovered() {
+                        theme.text_primary
+                    } else {
+                        theme.text_muted
+                    };
+                    ui.painter().text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        &mp.label,
+                        bold_font(12.5),
+                        text_color,
+                    );
+                    if resp.clicked() && !is_active {
+                        clicked = Some(mp.value.clone());
+                    }
+                }
+            });
+        });
+
+        clicked
     }
 
     fn draw_detail_screen(&mut self, ui: &mut egui::Ui, theme: &ThemePalette) {
         let Some(detail) = self.detail.as_mut() else {
             return;
         };
-        let course = &self.courses[detail.course_index];
+        let course = detail.course.clone();
 
         let back = accent_button(ui, "← Back", 12.5, None, true, theme);
         if back.clicked() {
@@ -1505,8 +1786,14 @@ impl GradeMenuApp {
                     &course.full_name
                 };
                 ui.label(bold_text(heading, 20.0, theme.text_primary));
-                if !course.code.is_empty() {
-                    ui.label(RichText::new(&course.code).size(12.5).color(theme.text_muted));
+                let subtitle = match (course.code.is_empty(), detail.mp_label.as_deref()) {
+                    (false, Some(mp)) => format!("{} • {mp}", course.code),
+                    (false, None) => course.code.clone(),
+                    (true, Some(mp)) => mp.to_string(),
+                    (true, None) => String::new(),
+                };
+                if !subtitle.is_empty() {
+                    ui.label(RichText::new(subtitle).size(12.5).color(theme.text_muted));
                 }
 
                 ui.add_space(8.0);
@@ -3234,7 +3521,11 @@ impl GradeMenuApp {
             && idx < self.courses.len()
         {
             self.active_tab = Tab::Grades;
-            self.detail = Some(DetailState::new(idx, &self.courses[idx]));
+            let cur_label = self
+                .current_marking_period
+                .as_deref()
+                .map(|v| self.marking_period_label(v));
+            self.detail = Some(DetailState::new(&self.courses[idx], cur_label));
         }
     }
 
@@ -3271,6 +3562,13 @@ impl GradeMenuApp {
                         if accent_button(ui, "Switch Account", 12.5, None, true, theme).clicked() {
                             self.screen = Screen::Login;
                             self.detail = None;
+                            self.courses.clear();
+                            self.courses_status.clear();
+                            self.mp_courses.clear();
+                            self.mp_loading = None;
+                            self.current_marking_period = None;
+                            self.selected_marking_period = None;
+                            self.marking_periods = MarkingPeriod::defaults();
                             self.show_past_credits = false;
                             self.student_profile = StudentProfile::default();
                         }
@@ -4265,7 +4563,7 @@ impl eframe::App for GradeMenuApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if !self.startup_hidden_done {
             self.startup_hidden_done = true;
-            if !self.window_visible {
+            if !self.window_visible.load(Ordering::SeqCst) {
                 hide_window(self.hwnd, ctx);
             }
         } else {
@@ -4278,6 +4576,9 @@ impl eframe::App for GradeMenuApp {
                     || (size.y - self.last_window_size[1]).abs() > 1.5)
             {
                 self.last_window_size = [size.x.round(), size.y.round()];
+                if let Ok(mut shared) = self.shared_window_size.lock() {
+                    *shared = self.last_window_size;
+                }
                 self.window_size_tweaked = true;
                 self.window_size_dirty = true;
             }
@@ -4957,14 +5258,55 @@ fn hide_window(_hwnd: Option<isize>, ctx: &egui::Context) {
 fn configure_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
 
-    let regular_candidates = [
-        r"C:\Windows\Fonts\segoeui.ttf",
-        r"C:\Windows\Fonts\arial.ttf",
-    ];
-    let bold_candidates = [
-        r"C:\Windows\Fonts\segoeuib.ttf",
-        r"C:\Windows\Fonts\arialbd.ttf",
-    ];
+    #[cfg(windows)]
+    let (regular_candidates, bold_candidates): (&[&str], &[&str]) = (
+        &[r"C:\Windows\Fonts\segoeui.ttf", r"C:\Windows\Fonts\arial.ttf"],
+        &[
+            r"C:\Windows\Fonts\segoeuib.ttf",
+            r"C:\Windows\Fonts\arialbd.ttf",
+        ],
+    );
+
+    #[cfg(target_os = "macos")]
+    let (regular_candidates, bold_candidates): (&[&str], &[&str]) = (
+        &[
+            "/System/Library/Fonts/SFNS.ttf",
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+            "/Library/Fonts/Arial.ttf",
+        ],
+        &[
+            "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+            "/Library/Fonts/Arial Bold.ttf",
+            "/System/Library/Fonts/SFNS.ttf",
+        ],
+    );
+
+    #[cfg(target_os = "linux")]
+    let (regular_candidates, bold_candidates): (&[&str], &[&str]) = (
+        &[
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans.ttf",
+            "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
+            "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        ],
+        &[
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+            "/usr/share/fonts/liberation-sans/LiberationSans-Bold.ttf",
+            "/usr/share/fonts/truetype/ubuntu/Ubuntu-B.ttf",
+            "/usr/share/fonts/noto/NotoSans-Bold.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+        ],
+    );
+
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    let (regular_candidates, bold_candidates): (&[&str], &[&str]) = (&[], &[]);
 
     if let Some(bytes) = regular_candidates
         .iter()

@@ -2,7 +2,7 @@ use crate::calendar::{
     color_seed_for, parse_hac_date, today_local, CalendarEvent, CalendarSource, SimpleDate,
 };
 use crate::models::{
-    Assignment, Category, Course, StudentProfile, TranscriptCourse, TranscriptData,
+    Assignment, Category, Course, MarkingPeriod, StudentProfile, TranscriptCourse, TranscriptData,
     TranscriptGpaEntry,
 };
 use directories::ProjectDirs;
@@ -35,9 +35,20 @@ const WEEKVIEW_PATH: &str = "/HomeAccess/Home/WeekView";
 
 pub struct HacData {
     pub courses: Vec<Course>,
+    pub marking_periods: Vec<MarkingPeriod>,
+    pub current_marking_period: Option<String>,
+    pub selected_marking_period: Option<String>,
+    pub selected_courses: Option<Vec<Course>>,
     pub transcript: TranscriptData,
     pub calendar_events: Vec<CalendarEvent>,
     pub profile: StudentProfile,
+}
+
+pub struct MarkingPeriodGrades {
+    pub requested_value: String,
+    pub active_value: Option<String>,
+    pub marking_periods: Vec<MarkingPeriod>,
+    pub courses: Vec<Course>,
 }
 
 #[derive(Debug, Error)]
@@ -52,6 +63,8 @@ pub enum HacError {
     SessionExpired,
     #[error("Login failed: {0}")]
     LoginFailed(String),
+    #[error("Could not switch marking period: {0}")]
+    MarkingPeriodUnavailable(String),
 }
 
 pub struct HacClient {
@@ -107,6 +120,7 @@ impl HacClient {
         base_url: &str,
         user: &str,
         pass: &str,
+        requested_mp: Option<&str>,
     ) -> Result<HacData, HacError> {
         let base = base_url.trim_end_matches('/');
         let assignments_url = format!("{base}{ASSIGNMENT_PATH}");
@@ -125,6 +139,28 @@ impl HacClient {
         }
 
         let courses = parse_assignments_html(&html);
+        let (marking_periods, current_marking_period) = parse_marking_periods(&html);
+
+        let mut selected_marking_period = current_marking_period.clone();
+        let mut selected_courses = None;
+
+        if let Some(req) = requested_mp {
+            let target = resolve_marking_period_value(&marking_periods, req);
+            if current_marking_period.as_deref() != Some(target.as_str())
+                && !target.is_empty()
+                && let Ok((action, fields)) =
+                    extract_assignments_postback_form(&html, &assignments_url, &target)
+            {
+                let post_html = self.client.post(&action).form(&fields).send().await?.text().await?;
+                if has_password_input(&post_html) {
+                    return Err(HacError::SessionExpired);
+                }
+                let (_, post_selected) = parse_marking_periods(&post_html);
+                selected_courses = Some(parse_assignments_html(&post_html));
+                selected_marking_period = post_selected.or(Some(target));
+            }
+        }
+
         let transcript = self.fetch_transcript(base).await;
         let calendar_events = self.fetch_calendar(base).await;
         let profile = self.fetch_demographic(base).await;
@@ -132,9 +168,73 @@ impl HacClient {
         self.save_cookies();
         Ok(HacData {
             courses,
+            marking_periods,
+            current_marking_period,
+            selected_marking_period,
+            selected_courses,
             transcript,
             calendar_events,
             profile,
+        })
+    }
+
+    pub async fn fetch_marking_period(
+        &self,
+        base_url: &str,
+        user: &str,
+        pass: &str,
+        run_value: &str,
+    ) -> Result<MarkingPeriodGrades, HacError> {
+        let base = base_url.trim_end_matches('/');
+        let assignments_url = format!("{base}{ASSIGNMENT_PATH}");
+
+        let mut html = self.client.get(&assignments_url).send().await?.text().await?;
+        if has_password_input(&html) {
+            if user.trim().is_empty() || pass.is_empty() {
+                return Err(HacError::SessionExpired);
+            }
+            self.login(base, user, pass).await?;
+            html = self.client.get(&assignments_url).send().await?.text().await?;
+        }
+
+        let (initial_periods, initial_selected) = parse_marking_periods(&html);
+        let target = resolve_marking_period_value(&initial_periods, run_value);
+
+        if initial_selected.as_deref() == Some(target.as_str()) {
+            self.save_cookies();
+            return Ok(MarkingPeriodGrades {
+                requested_value: run_value.to_string(),
+                active_value: initial_selected,
+                marking_periods: initial_periods,
+                courses: parse_assignments_html(&html),
+            });
+        }
+
+        let (action, fields) =
+            extract_assignments_postback_form(&html, &assignments_url, &target)?;
+        let post_html = self.client.post(&action).form(&fields).send().await?.text().await?;
+        if has_password_input(&post_html) {
+            return Err(HacError::SessionExpired);
+        }
+
+        if std::env::var_os("DEV").is_some() {
+            let _ = fs::write("debug-assignments-mp.html", &post_html);
+        }
+
+        let (post_periods, post_selected) = parse_marking_periods(&post_html);
+        let courses = parse_assignments_html(&post_html);
+        let marking_periods = if post_periods.is_empty() {
+            initial_periods
+        } else {
+            post_periods
+        };
+
+        self.save_cookies();
+        Ok(MarkingPeriodGrades {
+            requested_value: run_value.to_string(),
+            active_value: post_selected.or(Some(target)),
+            marking_periods,
+            courses,
         })
     }
 
@@ -636,6 +736,291 @@ pub fn parse_assignments_html(html: &str) -> Vec<Course> {
     }
 
     classes
+}
+
+fn format_marking_period_label(raw_text: &str, raw_value: &str) -> String {
+    static MP_NAMED_RE: OnceLock<Regex> = OnceLock::new();
+    static MP_ORDINAL_RE: OnceLock<Regex> = OnceLock::new();
+
+    let text = clean(raw_text);
+    if !text.is_empty() && text.chars().all(|c| c.is_ascii_digit()) {
+        return format!("MP{text}");
+    }
+
+    let named_re = MP_NAMED_RE
+        .get_or_init(|| Regex::new(r"(?i)^(?:mp|marking\s*period|run|rc|q|quarter)\s*(\d+)$").unwrap());
+    if let Some(caps) = named_re.captures(&text) {
+        return format!("MP{}", &caps[1]);
+    }
+
+    let ordinal_re = MP_ORDINAL_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)^(\d+)(?:st|nd|rd|th)?\s*(?:nine\s*weeks|9\s*weeks|marking\s*period|quarter|six\s*weeks|6\s*weeks)$",
+        )
+        .unwrap()
+    });
+    if let Some(caps) = ordinal_re.captures(&text) {
+        return format!("MP{}", &caps[1]);
+    }
+
+    if !text.is_empty() {
+        text
+    } else {
+        raw_value.trim().to_string()
+    }
+}
+
+pub fn parse_marking_periods(html: &str) -> (Vec<MarkingPeriod>, Option<String>) {
+    let doc = Html::parse_document(html);
+    let select_sel = Selector::parse("select").unwrap();
+    let option_sel = Selector::parse("option").unwrap();
+
+    let Some(select_el) = doc.select(&select_sel).find(|el| {
+        let id = el.value().attr("id").unwrap_or("").to_lowercase();
+        let name = el.value().attr("name").unwrap_or("").to_lowercase();
+        id.contains("reportcardrun") || name.contains("reportcardrun")
+    }) else {
+        return (Vec::new(), None);
+    };
+
+    let mut periods = Vec::new();
+    let mut selected = None;
+
+    for opt in select_el.select(&option_sel) {
+        let raw_text = clean(&opt.text().collect::<String>());
+        let raw_value = opt
+            .value()
+            .attr("value")
+            .map(|v| v.trim().to_string())
+            .unwrap_or_else(|| raw_text.clone());
+
+        let lower_text = raw_text.to_lowercase();
+        if raw_value.is_empty()
+            || raw_value.eq_ignore_ascii_case("all")
+            || lower_text.contains("all run")
+            || lower_text == "(all)"
+            || lower_text == "all"
+        {
+            continue;
+        }
+
+        if opt.value().attr("selected").is_some() {
+            selected = Some(raw_value.clone());
+        }
+
+        periods.push(MarkingPeriod {
+            label: format_marking_period_label(&raw_text, &raw_value),
+            value: raw_value,
+        });
+    }
+
+    (periods, selected)
+}
+
+fn resolve_marking_period_value(periods: &[MarkingPeriod], requested: &str) -> String {
+    if let Some(p) = periods.iter().find(|p| p.value == requested) {
+        return p.value.clone();
+    }
+    let mp_prefixed = format!("MP{}", requested.trim());
+    if let Some(p) = periods
+        .iter()
+        .find(|p| p.label.eq_ignore_ascii_case(requested) || p.label.eq_ignore_ascii_case(&mp_prefixed))
+    {
+        return p.value.clone();
+    }
+    requested.to_string()
+}
+
+fn extract_do_postback(attr: &str) -> Option<(String, String)> {
+    static POSTBACK_RE: OnceLock<Regex> = OnceLock::new();
+    let re = POSTBACK_RE.get_or_init(|| {
+        Regex::new(r#"(?i)__doPostBack\s*\(\s*['"]([^'"]*)['"]\s*,\s*['"]([^'"]*)['"]\s*\)"#)
+            .unwrap()
+    });
+    re.captures(attr)
+        .map(|caps| (caps[1].to_string(), caps[2].to_string()))
+}
+
+pub fn extract_assignments_postback_form(
+    html: &str,
+    assignments_url: &str,
+    run_value: &str,
+) -> Result<(String, Vec<(String, String)>), HacError> {
+    let doc = Html::parse_document(html);
+    let form_sel = Selector::parse("form").unwrap();
+    let select_sel = Selector::parse("select[name]").unwrap();
+    let input_sel = Selector::parse("input[name]").unwrap();
+    let option_sel = Selector::parse("option").unwrap();
+    let trigger_sel = Selector::parse("button, input, a").unwrap();
+
+    let is_rc_select = |el: &ElementRef<'_>| {
+        let id = el.value().attr("id").unwrap_or("").to_lowercase();
+        let name = el.value().attr("name").unwrap_or("").to_lowercase();
+        id.contains("reportcardrun") || name.contains("reportcardrun")
+    };
+
+    let form = doc
+        .select(&form_sel)
+        .find(|f| f.select(&select_sel).any(|s| is_rc_select(&s)))
+        .or_else(|| doc.select(&form_sel).next())
+        .ok_or_else(|| HacError::MarkingPeriodUnavailable("Assignments form not found".into()))?;
+
+    let rc_select = form
+        .select(&select_sel)
+        .find(|s| is_rc_select(s))
+        .ok_or_else(|| {
+            HacError::MarkingPeriodUnavailable("Report card run selector not found".into())
+        })?;
+
+    let rc_name = rc_select
+        .value()
+        .attr("name")
+        .unwrap_or_default()
+        .to_string();
+    let rc_onchange = rc_select.value().attr("onchange").unwrap_or_default().to_string();
+
+    let mut rc_options = Vec::new();
+    for opt in rc_select.select(&option_sel) {
+        let text = clean(&opt.text().collect::<String>());
+        let val = opt
+            .value()
+            .attr("value")
+            .map(|v| v.trim().to_string())
+            .unwrap_or_else(|| text.clone());
+        let label = format_marking_period_label(&text, &val);
+        rc_options.push((val, text, label));
+    }
+
+    let mp_prefixed = format!("MP{}", run_value.trim());
+    let target_value = rc_options
+        .iter()
+        .find(|(val, _, _)| val == run_value)
+        .or_else(|| {
+            rc_options.iter().find(|(_, text, label)| {
+                label.eq_ignore_ascii_case(run_value)
+                    || label.eq_ignore_ascii_case(&mp_prefixed)
+                    || text.eq_ignore_ascii_case(run_value)
+            })
+        })
+        .map(|(val, _, _)| val.clone())
+        .unwrap_or_else(|| run_value.to_string());
+
+    let mut map: HashMap<String, String> = HashMap::new();
+    let mut order: Vec<String> = Vec::new();
+    let mut set_field = |name: String, val: String| {
+        if !map.contains_key(&name) {
+            order.push(name.clone());
+        }
+        map.insert(name, val);
+    };
+
+    for el in form.select(&input_sel) {
+        let Some(name) = el.value().attr("name") else {
+            continue;
+        };
+        let input_type = el.value().attr("type").unwrap_or("text").to_lowercase();
+        if matches!(
+            input_type.as_str(),
+            "submit" | "button" | "image" | "reset" | "file"
+        ) {
+            continue;
+        }
+        if matches!(input_type.as_str(), "checkbox" | "radio")
+            && el.value().attr("checked").is_none()
+        {
+            continue;
+        }
+        let val = el.value().attr("value").unwrap_or("").to_string();
+        set_field(name.to_string(), val);
+    }
+
+    for el in form.select(&select_sel) {
+        let Some(name) = el.value().attr("name") else {
+            continue;
+        };
+        if name == rc_name {
+            set_field(name.to_string(), target_value.clone());
+        } else {
+            let selected = el
+                .select(&option_sel)
+                .find(|opt| opt.value().attr("selected").is_some())
+                .or_else(|| el.select(&option_sel).next());
+            let val = selected
+                .and_then(|opt| opt.value().attr("value"))
+                .unwrap_or("")
+                .to_string();
+            set_field(name.to_string(), val);
+        }
+    }
+
+    let refresh_trigger = form.select(&trigger_sel).find(|el| {
+        let id = el.value().attr("id").unwrap_or("").to_lowercase();
+        let name = el.value().attr("name").unwrap_or("").to_lowercase();
+        id.contains("btnrefreshview")
+            || name.contains("btnrefreshview")
+            || id.contains("refreshview")
+            || name.contains("refreshview")
+    });
+
+    if let Some(trigger) = refresh_trigger {
+        let tag = trigger.value().name().to_lowercase();
+        let input_type = trigger.value().attr("type").unwrap_or("").to_lowercase();
+        let postback = trigger
+            .value()
+            .attr("onclick")
+            .and_then(extract_do_postback)
+            .or_else(|| trigger.value().attr("href").and_then(extract_do_postback));
+
+        if let Some((target, arg)) = postback {
+            set_field("__EVENTTARGET".to_string(), target);
+            set_field("__EVENTARGUMENT".to_string(), arg);
+        } else if (tag == "input" && input_type == "submit")
+            || (tag == "button" && (input_type.is_empty() || input_type == "submit"))
+        {
+            if let Some(btn_name) = trigger.value().attr("name") {
+                set_field("__EVENTTARGET".to_string(), String::new());
+                set_field("__EVENTARGUMENT".to_string(), String::new());
+                let btn_val = trigger
+                    .value()
+                    .attr("value")
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| clean(&trigger.text().collect::<String>()));
+                set_field(btn_name.to_string(), btn_val);
+            }
+        } else if let Some(btn_name) = trigger.value().attr("name") {
+            set_field("__EVENTTARGET".to_string(), btn_name.to_string());
+            set_field("__EVENTARGUMENT".to_string(), String::new());
+        } else if let Some((target, arg)) = extract_do_postback(&rc_onchange) {
+            set_field("__EVENTTARGET".to_string(), target);
+            set_field("__EVENTARGUMENT".to_string(), arg);
+        }
+    } else if let Some((target, arg)) = extract_do_postback(&rc_onchange) {
+        set_field("__EVENTTARGET".to_string(), target);
+        set_field("__EVENTARGUMENT".to_string(), arg);
+    } else {
+        let derived = if rc_name.contains("ddlReportCardRuns") {
+            rc_name.replace("ddlReportCardRuns", "btnRefreshView")
+        } else {
+            "ctl00$plnMain$btnRefreshView".to_string()
+        };
+        set_field("__EVENTTARGET".to_string(), derived);
+        set_field("__EVENTARGUMENT".to_string(), String::new());
+    }
+
+    let action_attr = form.value().attr("action").unwrap_or("").trim();
+    let base = Url::parse(assignments_url)?;
+    let action_url = if action_attr.is_empty() {
+        assignments_url.to_string()
+    } else {
+        base.join(action_attr)?.to_string()
+    };
+
+    let fields = order
+        .into_iter()
+        .filter_map(|k| map.remove(&k).map(|v| (k, v)))
+        .collect();
+
+    Ok((action_url, fields))
 }
 
 pub fn extract_transcript_iframe_src(html: &str) -> Option<String> {
@@ -2406,6 +2791,128 @@ mod tests {
         assert_eq!(
             extract_demographic_iframe_src(html).as_deref(),
             Some("/HomeAccess/Content/Student/Registration.aspx")
+        );
+    }
+
+    #[test]
+    fn test_parse_marking_periods_numeric_and_all_runs() {
+        let html = r#"
+        <select name="ctl00$plnMain$ddlReportCardRuns" id="plnMain_ddlReportCardRuns">
+            <option value="ALL">(All Runs)</option>
+            <option value="1-2026">1</option>
+            <option selected="selected" value="2-2026">2</option>
+            <option value="3-2026">3</option>
+            <option value="4-2026">4</option>
+        </select>
+        "#;
+        let (periods, selected) = parse_marking_periods(html);
+        assert_eq!(selected.as_deref(), Some("2-2026"));
+        assert_eq!(
+            periods,
+            vec![
+                MarkingPeriod {
+                    value: "1-2026".into(),
+                    label: "MP1".into()
+                },
+                MarkingPeriod {
+                    value: "2-2026".into(),
+                    label: "MP2".into()
+                },
+                MarkingPeriod {
+                    value: "3-2026".into(),
+                    label: "MP3".into()
+                },
+                MarkingPeriod {
+                    value: "4-2026".into(),
+                    label: "MP4".into()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn test_parse_marking_periods_named_labels() {
+        let html = r#"
+        <select name="ctl00$plnMain$ddlReportCardRuns">
+            <option value="1">1st Nine Weeks</option>
+            <option value="2">MP2</option>
+            <option value="3">Quarter 3</option>
+        </select>
+        "#;
+        let (periods, selected) = parse_marking_periods(html);
+        assert_eq!(selected, None);
+        assert_eq!(periods[0].label, "MP1");
+        assert_eq!(periods[1].label, "MP2");
+        assert_eq!(periods[2].label, "MP3");
+    }
+
+    #[test]
+    fn test_extract_assignments_postback_form_dopostback() {
+        let html = r#"
+        <form method="post" action="/HomeAccess/Content/Student/Assignments.aspx">
+            <input type="hidden" name="__EVENTTARGET" value="" />
+            <input type="hidden" name="__EVENTARGUMENT" value="" />
+            <input type="hidden" name="__VIEWSTATE" value="vs123" />
+            <input type="hidden" name="__VIEWSTATEGENERATOR" value="gen456" />
+            <input type="hidden" name="__EVENTVALIDATION" value="ev789" />
+            <select name="ctl00$plnMain$ddlReportCardRuns" id="plnMain_ddlReportCardRuns">
+                <option value="1-2026">1</option>
+                <option selected="selected" value="2-2026">2</option>
+                <option value="3-2026">3</option>
+                <option value="4-2026">4</option>
+            </select>
+            <select name="ctl00$plnMain$ddlClasses">
+                <option selected="selected" value="ALL">(All Classes)</option>
+            </select>
+            <button id="plnMain_btnRefreshView" name="ctl00$plnMain$btnRefreshView"
+                onclick="__doPostBack('ctl00$plnMain$btnRefreshView',''); return false;">Refresh View</button>
+        </form>
+        "#;
+        let (action, fields) = extract_assignments_postback_form(
+            html,
+            "https://hac.example.org/HomeAccess/Content/Student/Assignments.aspx",
+            "1-2026",
+        )
+        .unwrap();
+        assert_eq!(
+            action,
+            "https://hac.example.org/HomeAccess/Content/Student/Assignments.aspx"
+        );
+        let map: HashMap<_, _> = fields.into_iter().collect();
+        assert_eq!(map.get("__VIEWSTATE").unwrap(), "vs123");
+        assert_eq!(map.get("__VIEWSTATEGENERATOR").unwrap(), "gen456");
+        assert_eq!(map.get("__EVENTVALIDATION").unwrap(), "ev789");
+        assert_eq!(
+            map.get("__EVENTTARGET").unwrap(),
+            "ctl00$plnMain$btnRefreshView"
+        );
+        assert_eq!(map.get("ctl00$plnMain$ddlReportCardRuns").unwrap(), "1-2026");
+        assert_eq!(map.get("ctl00$plnMain$ddlClasses").unwrap(), "ALL");
+    }
+
+    #[test]
+    fn test_extract_assignments_postback_form_submit_input() {
+        let html = r#"
+        <form method="post" action="Assignments.aspx">
+            <input type="hidden" name="__VIEWSTATE" value="vs" />
+            <select name="ctl00$plnMain$ddlReportCardRuns" id="plnMain_ddlReportCardRuns">
+                <option value="1-2026">1</option>
+                <option selected="selected" value="2-2026">2</option>
+            </select>
+            <input type="submit" id="plnMain_btnRefreshView" name="ctl00$plnMain$btnRefreshView" value="Refresh View" />
+        </form>
+        "#;
+        let (_action, fields) = extract_assignments_postback_form(
+            html,
+            "https://hac.example.org/HomeAccess/Content/Student/Assignments.aspx",
+            "MP1",
+        )
+        .unwrap();
+        let map: HashMap<_, _> = fields.into_iter().collect();
+        assert_eq!(map.get("ctl00$plnMain$ddlReportCardRuns").unwrap(), "1-2026");
+        assert_eq!(
+            map.get("ctl00$plnMain$btnRefreshView").unwrap(),
+            "Refresh View"
         );
     }
 }

@@ -206,6 +206,24 @@ pub fn calc_gpa(
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MarkingPeriod {
+    pub value: String,
+    pub label: String,
+}
+
+impl MarkingPeriod {
+    pub fn defaults() -> Vec<Self> {
+        (1..=4)
+            .map(|n| Self {
+                value: n.to_string(),
+                label: format!("MP{n}"),
+            })
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct District {
     pub name: String,
     pub url: String,
@@ -582,5 +600,15 @@ mod tests {
         let expected_w = (4.5 * 0.5 + 3.5 * 0.5 + 4.0 * 0.5) / 1.5;
         assert!((summary.unweighted.unwrap() - expected_uw).abs() < 1e-6);
         assert!((summary.weighted.unwrap() - expected_w).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_marking_period_defaults() {
+        let mps = MarkingPeriod::defaults();
+        assert_eq!(mps.len(), 4);
+        assert_eq!(mps[0].value, "1");
+        assert_eq!(mps[0].label, "MP1");
+        assert_eq!(mps[3].value, "4");
+        assert_eq!(mps[3].label, "MP4");
     }
 }
