@@ -18,6 +18,20 @@ if [[ "$MISSING" -ne 0 ]]; then
   exit 1
 fi
 
+BUILD_DEB=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --deb)
+      BUILD_DEB=1
+      shift
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      exit 1
+      ;;
+  esac
+done
+
 cargo build --release
 
 mkdir -p "$ROOT_DIR/dist"
@@ -25,3 +39,12 @@ cp "$ROOT_DIR/target/release/grade-menu" "$ROOT_DIR/dist/grade-menu"
 chmod +x "$ROOT_DIR/dist/grade-menu"
 
 echo "Built: $ROOT_DIR/dist/grade-menu"
+
+if [[ "$BUILD_DEB" -eq 1 ]] || cargo deb --version >/dev/null 2>&1; then
+  if ! cargo deb --version >/dev/null 2>&1; then
+    echo "cargo-deb not found. Install it with: cargo install cargo-deb" >&2
+    exit 1
+  fi
+  cargo deb --no-build --output "$ROOT_DIR/dist/grade-menu-linux-x86_64.deb"
+  echo "Built DEB: $ROOT_DIR/dist/grade-menu-linux-x86_64.deb"
+fi

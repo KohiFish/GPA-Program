@@ -5,10 +5,21 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
 TARGET=""
+BUILD_DMG=0
+DMG_NAME="Grade-Menu.dmg"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --target)
       TARGET="${2:-}"
+      shift 2
+      ;;
+    --dmg)
+      BUILD_DMG=1
+      shift
+      ;;
+    --dmg-name)
+      DMG_NAME="${2:-Grade-Menu.dmg}"
+      BUILD_DMG=1
       shift 2
       ;;
     *)
@@ -90,3 +101,18 @@ fi
 echo "Built: $APP_DIR"
 echo "Run with: open \"$APP_DIR\""
 echo "Install with: cp -R \"$APP_DIR\" /Applications/"
+
+if [[ "$BUILD_DMG" -eq 1 ]]; then
+  if ! command -v hdiutil >/dev/null 2>&1; then
+    echo "hdiutil not found; cannot create .dmg on this OS." >&2
+    exit 1
+  fi
+  DMG_STAGE="$(mktemp -d)"
+  cp -R "$APP_DIR" "$DMG_STAGE/"
+  ln -s /Applications "$DMG_STAGE/Applications"
+  DMG_PATH="$ROOT_DIR/dist/$DMG_NAME"
+  rm -f "$DMG_PATH"
+  hdiutil create -volname "Grade Menu" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_PATH"
+  rm -rf "$DMG_STAGE"
+  echo "Built DMG: $DMG_PATH"
+fi

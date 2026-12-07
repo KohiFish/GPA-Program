@@ -48,3 +48,15 @@ lto = true
 codegen-units = 1
 strip = true
 panic = "abort"
+
+[package.metadata.deb]
+name = "grade-menu"
+maintainer = "KohiFish"
+section = "utils"
+priority = "optional"
+depends = "libgtk-3-0, libayatana-appindicator3-1 | libappindicator3-1, libxdo3, libxkbcommon0, libxcb-shape0, libxcb-xfixes0, libgl1"
+assets = [
+    ["target/release/grade-menu", "usr/bin/grade-menu", "755"],
+    ["assets/grade-menu.desktop", "usr/share/applications/grade-menu.desktop", "644"],
+    ["icon.png", "usr/share/pixmaps/grade-menu.png", "644"],
+]

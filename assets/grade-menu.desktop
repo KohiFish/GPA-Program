@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Grade Menu
+Comment=Pure Rust HAC grade viewer and what-if calculator
+Exec=grade-menu
+Icon=grade-menu
+Terminal=false
+Categories=Utility;Education;
+StartupNotify=false
