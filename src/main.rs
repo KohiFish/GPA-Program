@@ -383,11 +383,15 @@ fn main() -> eframe::Result<()> {
     #[cfg(target_os = "macos")]
     let mut macos_tray_icon = Some(tray_icon_img);
     #[cfg(target_os = "macos")]
-    let start_visible = false;
+    let start_visible = true;
 
     let (_hotkey_manager, hotkey_id) = match GlobalHotKeyManager::new() {
         Ok(manager) => {
-            let hotkey = HotKey::new(Some(Modifiers::CONTROL | Modifiers::ALT), Code::Digit1);
+            #[cfg(target_os = "macos")]
+            let modifiers = Modifiers::SUPER | Modifiers::ALT;
+            #[cfg(not(target_os = "macos"))]
+            let modifiers = Modifiers::CONTROL | Modifiers::ALT;
+            let hotkey = HotKey::new(Some(modifiers), Code::Digit1);
             if let Err(err) = manager.register(hotkey) {
                 eprintln!("Registration failed for global shortcut: {err}");
                 (Some(manager), None)
@@ -453,7 +457,7 @@ fn main() -> eframe::Result<()> {
                 match TrayIconBuilder::new()
                     .with_menu(Box::new(tray_menu))
                     .with_menu_on_left_click(false)
-                    .with_tooltip("Grade Menu (⌃⌥1)")
+                    .with_tooltip("Grade Menu (⌘⌥1)")
                     .with_icon(icon)
                     .build()
                 {

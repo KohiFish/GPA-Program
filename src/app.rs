@@ -762,7 +762,7 @@ impl GradeMenuApp {
                             Vec2::new(28.0, 24.0),
                         );
                         #[cfg(target_os = "macos")]
-                        let hide_hover = "Hide to menu bar (⌃⌥1)";
+                        let hide_hover = "Hide to menu bar (⌘⌥1)";
                         #[cfg(not(target_os = "macos"))]
                         let hide_hover = "Hide to tray (Ctrl+Alt+1)";
                         if hide_btn.on_hover_text(hide_hover).clicked() {
@@ -3761,8 +3761,12 @@ impl GradeMenuApp {
                     ui.set_width((ui.available_width() - 6.0).max(160.0));
                     ui.label(RichText::new("APP INFO").size(11.0).color(theme.text_muted));
                     ui.add_space(6.0);
+                    #[cfg(target_os = "macos")]
+                    let hotkey_label = "Global Hotkey: Cmd + Option + 1";
+                    #[cfg(not(target_os = "macos"))]
+                    let hotkey_label = "Global Hotkey: Ctrl + Alt + 1";
                     ui.label(
-                        RichText::new("Global Hotkey: Ctrl + Alt + 1")
+                        RichText::new(hotkey_label)
                             .size(13.5)
                             .color(theme.text_primary),
                     );
